@@ -91,7 +91,86 @@ impl QgoChannel {
     }
 }
 
+/// Sentinel value for `VmVal::QReg::phys_base` when qubits are symbolic or non-contiguous.
+pub const PHYS_UNMAPPED: u32 = u32::MAX;
+
+/// Copy-on-Write slice payload with optional Tri-Color GC handle.
+#[derive(Debug, Clone)]
+pub struct SliceObj {
+    pub elems: Vec<VmVal>,
+    pub gc: Option<GcHandle>,
+}
+
+/// Shared field-index layout for a QGo struct type (eliminates per-instance HashMaps).
+#[derive(Debug, Clone)]
+pub struct StructLayout {
+    pub name: Arc<str>,
+    pub field_names: Vec<String>,
+    pub field_index: HashMap<String, usize>,
+}
+
+impl StructLayout {
+    pub fn new(name: impl Into<Arc<str>>, field_names: Vec<String>) -> Arc<Self> {
+        let mut field_index = HashMap::with_capacity(field_names.len());
+        for (i, fname) in field_names.iter().enumerate() {
+            field_index.insert(fname.clone(), i);
+        }
+        Arc::new(Self {
+            name: name.into(),
+            field_names,
+            field_index,
+        })
+    }
+
+    #[inline]
+    pub fn find_field(&self, name: &str) -> Option<usize> {
+        if self.field_names.len() <= 8 {
+            self.field_names.iter().position(|n| n == name)
+        } else {
+            self.field_index.get(name).copied()
+        }
+    }
+}
+
+/// Copy-on-Write indexed struct instance payload.
+#[derive(Debug, Clone)]
+pub struct StructObj {
+    pub layout: Arc<StructLayout>,
+    pub fields: Vec<VmVal>,
+    pub gc: Option<GcHandle>,
+}
+
+impl PartialEq for StructObj {
+    fn eq(&self, other: &Self) -> bool {
+        if self.layout.name != other.layout.name {
+            return false;
+        }
+        if Arc::ptr_eq(&self.layout, &other.layout) || self.layout.field_names == other.layout.field_names {
+            return self.fields == other.fields;
+        }
+        if self.fields.len() != other.fields.len() {
+            return false;
+        }
+        for (name, &idx_a) in &self.layout.field_index {
+            match other.layout.field_index.get(name) {
+                Some(&idx_b) if self.fields[idx_a] == other.fields[idx_b] => {}
+                _ => return false,
+            }
+        }
+        true
+    }
+}
+
+/// Shared closure payload (boxed behind `Arc` to keep `size_of::<VmVal>() <= 24`).
+#[derive(Debug, Clone)]
+pub struct ClosureObj {
+    pub params: Vec<String>,
+    pub body: Block,
+    pub env: HashMap<String, VmVal>,
+}
+
 /// Runtime value in the Hybrid Classical-Quantum Virtual Machine (`QGoVM`).
+/// Compact 24-byte representation with `Arc`-backed Copy-on-Write heap payloads (`Send + Sync`).
 #[derive(Debug, Clone)]
 pub enum VmVal {
     Void,
@@ -99,21 +178,18 @@ pub enum VmVal {
     Float(f64),
     Complex(f64, f64),
     Bool(bool),
-    Str(String),
-    Slice(Vec<VmVal>, Option<GcHandle>),
-    Map(HashMap<String, VmVal>),
+    Str(Arc<String>),
+    Slice(Arc<SliceObj>),
+    Map(Arc<HashMap<String, VmVal>>),
     Chan(Arc<QgoChannel>),
-    Tuple(Vec<VmVal>),
-    Closure {
-        params: Vec<String>,
-        body: Block,
-        env: HashMap<String, VmVal>,
-    },
-    Struct(String, HashMap<String, VmVal>, Option<GcHandle>),
+    Tuple(Arc<Vec<VmVal>>),
+    Closure(Arc<ClosureObj>),
+    Struct(Arc<StructObj>),
     QReg {
-        reg: String,
-        offset: usize,
-        width: usize,
+        reg: Arc<String>,
+        offset: u32,
+        width: u32,
+        phys_base: u32,
     },
 }
 
@@ -125,21 +201,23 @@ impl PartialEq for VmVal {
             (VmVal::Float(a), VmVal::Float(b)) => a == b,
             (VmVal::Complex(ar, ai), VmVal::Complex(br, bi)) => ar == br && ai == bi,
             (VmVal::Bool(a), VmVal::Bool(b)) => a == b,
-            (VmVal::Str(a), VmVal::Str(b)) => a == b,
-            (VmVal::Slice(a, _), VmVal::Slice(b, _)) => a == b,
-            (VmVal::Map(a), VmVal::Map(b)) => a == b,
-            (VmVal::Tuple(a), VmVal::Tuple(b)) => a == b,
-            (VmVal::Struct(na, fa, _), VmVal::Struct(nb, fb, _)) => na == nb && fa == fb,
+            (VmVal::Str(a), VmVal::Str(b)) => Arc::ptr_eq(a, b) || a == b,
+            (VmVal::Slice(a), VmVal::Slice(b)) => Arc::ptr_eq(a, b) || a.elems == b.elems,
+            (VmVal::Map(a), VmVal::Map(b)) => Arc::ptr_eq(a, b) || a == b,
+            (VmVal::Tuple(a), VmVal::Tuple(b)) => Arc::ptr_eq(a, b) || a == b,
+            (VmVal::Struct(a), VmVal::Struct(b)) => Arc::ptr_eq(a, b) || a == b,
             (
                 VmVal::QReg {
                     reg: ra,
                     offset: oa,
                     width: wa,
+                    ..
                 },
                 VmVal::QReg {
                     reg: rb,
                     offset: ob,
                     width: wb,
+                    ..
                 },
             ) => ra == rb && oa == ob && wa == wb,
             _ => false,
@@ -148,28 +226,66 @@ impl PartialEq for VmVal {
 }
 
 impl VmVal {
+    /// Fast inline clone prioritizing copy-only scalar variants (`Int`, `Float`, `Bool`, `Void`).
+    #[inline(always)]
+    pub fn fast_clone(&self) -> Self {
+        match self {
+            VmVal::Int(n) => VmVal::Int(*n),
+            VmVal::Float(f) => VmVal::Float(*f),
+            VmVal::Bool(b) => VmVal::Bool(*b),
+            VmVal::Void => VmVal::Void,
+            other => other.clone(),
+        }
+    }
+
+    #[inline]
+    pub fn str_val(s: impl Into<String>) -> Self {
+        VmVal::Str(Arc::new(s.into()))
+    }
+
+    #[inline]
+    pub fn as_str_ref(&self) -> Option<&str> {
+        match self {
+            VmVal::Str(s) => Some(s.as_str()),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub fn phys_qubit_idx(&self, bit: usize) -> Option<usize> {
+        match self {
+            VmVal::QReg {
+                width, phys_base, ..
+            } if *phys_base != PHYS_UNMAPPED && bit < (*width as usize) => {
+                Some(*phys_base as usize + bit)
+            }
+            _ => None,
+        }
+    }
+
     pub fn gc_handle(&self) -> Option<GcHandle> {
         match self {
-            VmVal::Slice(_, h) | VmVal::Struct(_, _, h) => *h,
+            VmVal::Slice(s) => s.gc,
+            VmVal::Struct(s) => s.gc,
             _ => None,
         }
     }
 
     pub fn collect_gc_roots(&self, out: &mut Vec<GcHandle>) {
         match self {
-            VmVal::Slice(items, h) => {
-                if let Some(handle) = h {
-                    out.push(*handle);
+            VmVal::Slice(s) => {
+                if let Some(handle) = s.gc {
+                    out.push(handle);
                 }
-                for item in items {
+                for item in &s.elems {
                     item.collect_gc_roots(out);
                 }
             }
-            VmVal::Struct(_, fields, h) => {
-                if let Some(handle) = h {
-                    out.push(*handle);
+            VmVal::Struct(s) => {
+                if let Some(handle) = s.gc {
+                    out.push(handle);
                 }
-                for v in fields.values() {
+                for v in &s.fields {
                     v.collect_gc_roots(out);
                 }
             }
@@ -177,6 +293,7 @@ impl VmVal {
         }
     }
 
+    #[inline]
     pub fn as_int(&self) -> i64 {
         match self {
             VmVal::Int(n) => *n,
@@ -186,6 +303,7 @@ impl VmVal {
         }
     }
 
+    #[inline]
     pub fn as_float(&self) -> f64 {
         match self {
             VmVal::Float(f) => *f,
@@ -194,6 +312,7 @@ impl VmVal {
         }
     }
 
+    #[inline]
     pub fn as_bool(&self) -> bool {
         match self {
             VmVal::Bool(b) => *b,
@@ -205,20 +324,23 @@ impl VmVal {
 
     pub fn as_str(&self) -> String {
         match self {
-            VmVal::Str(s) => s.clone(),
+            VmVal::Str(s) => s.as_ref().clone(),
             VmVal::Int(n) => n.to_string(),
             VmVal::Float(f) => format!("{}", f),
             VmVal::Complex(re, im) => format!("({}+{}i)", re, im),
             VmVal::Bool(b) => b.to_string(),
             VmVal::Void => "void".to_owned(),
-            VmVal::Slice(items, _) => {
-                let parts: Vec<String> = items.iter().map(|v| v.as_str()).collect();
+            VmVal::Slice(s) => {
+                let parts: Vec<String> = s.elems.iter().map(|v| v.as_str()).collect();
                 format!("[{}]", parts.join(", "))
             }
             VmVal::Map(entries) => {
                 let mut pairs: Vec<_> = entries.iter().collect();
                 pairs.sort_by_key(|(k, _)| *k);
-                let s: Vec<String> = pairs.into_iter().map(|(k, v)| format!("{}: {}", k, v.as_str())).collect();
+                let s: Vec<String> = pairs
+                    .into_iter()
+                    .map(|(k, v)| format!("{}: {}", k, v.as_str()))
+                    .collect();
                 format!("map[{}]", s.join(", "))
             }
             VmVal::Chan(_) => "<chan>".to_owned(),
@@ -226,17 +348,25 @@ impl VmVal {
                 let parts: Vec<String> = items.iter().map(|v| v.as_str()).collect();
                 format!("({})", parts.join(", "))
             }
-            VmVal::Closure { .. } => "<closure>".to_owned(),
-            VmVal::Struct(name, fields, _) => {
-                let mut pairs: Vec<_> = fields.iter().collect();
+            VmVal::Closure(_) => "<closure>".to_owned(),
+            VmVal::Struct(st) => {
+                let mut pairs: Vec<(&str, &VmVal)> = st
+                    .layout
+                    .field_names
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, k)| st.fields.get(i).map(|v| (k.as_str(), v)))
+                    .collect();
                 pairs.sort_by_key(|(k, _)| *k);
                 let s: Vec<String> = pairs
                     .into_iter()
                     .map(|(k, v)| format!("{}: {}", k, v.as_str()))
                     .collect();
-                format!("{}{{ {} }}", name, s.join(", "))
+                format!("{}{{ {} }}", st.layout.name, s.join(", "))
             }
-            VmVal::QReg { reg, offset, width } => {
+            VmVal::QReg {
+                reg, offset, width, ..
+            } => {
                 format!("{}[{}..{}]", reg, offset, offset + width)
             }
         }
@@ -244,9 +374,15 @@ impl VmVal {
 
     pub fn wires(&self) -> Vec<QubitWire> {
         match self {
-            VmVal::QReg { reg, offset, width } => (*offset..(*offset + *width))
-                .map(|i| QubitWire::new(reg.clone(), i))
-                .collect(),
+            VmVal::QReg {
+                reg, offset, width, ..
+            } => {
+                let off = *offset as usize;
+                let w = *width as usize;
+                (off..(off + w))
+                    .map(|i| QubitWire::new(reg.as_ref().clone(), i))
+                    .collect()
+            }
             _ => Vec::new(),
         }
     }
@@ -260,14 +396,28 @@ pub enum FlowSignal {
     Continue,
 }
 
-/// Hybrid Classical-Quantum Virtual Machine executing `.qg` AST modules with a live `StatevectorSim`
-/// and a Tri-Color Mark-and-Sweep Classical Garbage Collector (`ClassicalHeapGC`).
+/// Logged Clifford operation for transparent promotion from `StabilizerSim` to `StatevectorSim`.
+#[derive(Debug, Clone)]
+enum CliffordLogOp {
+    Gate1Q(MirGateKind, usize),
+    Cx(usize, usize),
+    Cz(usize, usize),
+    Swap(usize, usize),
+}
+
+/// Hybrid Classical-Quantum Virtual Machine executing `.qg` AST/Bytecode modules with a live `StatevectorSim`
+/// (and optional auto-promoting `StabilizerSim` Clifford fast-path) plus a Tri-Color Mark-and-Sweep GC.
 pub struct QGoVM {
     pub consts: HashMap<String, VmVal>,
     pub const_uints: HashMap<String, usize>,
     pub structs: HashMap<String, Vec<(String, TypeExpr)>>,
-    pub funcs: HashMap<String, FuncDecl>,
+    pub struct_layouts: HashMap<String, Arc<StructLayout>>,
+    pub funcs: HashMap<String, Arc<FuncDecl>>,
     pub sim: StatevectorSim,
+    /// Optional $O(N^2/64)$ bit-packed Clifford fast-path simulator (`with_auto_stabilizer(true)`).
+    pub stab_sim: Option<crate::StabilizerSim>,
+    clifford_allocs: Vec<(QubitWire, bool)>,
+    clifford_log: Vec<CliffordLogOp>,
     pub gc: ClassicalHeapGC,
     pub net: Arc<Mutex<crate::net::NetRuntime>>,
     pub call_frame_stack: Vec<HashMap<String, VmVal>>,
@@ -276,21 +426,43 @@ pub struct QGoVM {
     pub cli_args: Vec<String>,
     pub active_panic: Option<String>,
     next_qreg_id: usize,
-    /// When `Some`, quantum gates are recorded into this buffer (for `adj` / `ctrl` transform)
+    /// When non-empty, quantum gates are recorded into this buffer (for `adj` / `ctrl` transform)
     /// before being committed to `self.sim`.
     recording_stack: Vec<Vec<MirStmt>>,
+    /// Active direct physical control bitmask for zero-alloc `ctrl(q)` fast path.
+    active_ctrl_mask: usize,
     /// Per-call-frame stack of classical `defer Call(...)` expressions executed LIFO on return.
     defer_stack: Vec<Vec<Expr>>,
+    /// Compiled slot-based bytecode module (lazily synchronized with `self.funcs`).
+    pub(crate) bytecode: Arc<crate::bytecode::BytecodeModule>,
+    /// Shared value stack for active bytecode frames (scanned as GC roots).
+    pub(crate) bc_stack: Vec<VmVal>,
+    /// Whether bytecode execution is enabled (`QGO_VM_MODE=ast` disables it for differential testing).
+    pub use_bytecode: bool,
 }
 
 impl QGoVM {
     pub fn new(ast: &SourceFile, synth_mode: SynthMode) -> Self {
+        let use_bytecode = std::env::var("QGO_VM_MODE")
+            .map(|v| !v.eq_ignore_ascii_case("ast"))
+            .unwrap_or(true);
+        let auto_stab = std::env::var("QGO_BACKEND")
+            .map(|v| v.eq_ignore_ascii_case("auto") || v.eq_ignore_ascii_case("stabilizer"))
+            .unwrap_or(false);
         let mut vm = Self {
             consts: HashMap::new(),
             const_uints: HashMap::new(),
             structs: HashMap::new(),
+            struct_layouts: HashMap::new(),
             funcs: HashMap::new(),
             sim: StatevectorSim::new(),
+            stab_sim: if auto_stab {
+                Some(crate::StabilizerSim::new())
+            } else {
+                None
+            },
+            clifford_allocs: Vec::new(),
+            clifford_log: Vec::new(),
             gc: ClassicalHeapGC::new(),
             net: Arc::new(Mutex::new(crate::net::NetRuntime::new())),
             call_frame_stack: Vec::new(),
@@ -300,10 +472,239 @@ impl QGoVM {
             active_panic: None,
             next_qreg_id: 0,
             recording_stack: Vec::new(),
+            active_ctrl_mask: 0,
             defer_stack: Vec::new(),
+            bytecode: Arc::new(crate::bytecode::BytecodeModule::default()),
+            bc_stack: Vec::with_capacity(256),
+            use_bytecode,
         };
         vm.load_module(ast);
         vm
+    }
+
+    pub fn with_bytecode(mut self, enabled: bool) -> Self {
+        self.use_bytecode = enabled;
+        self
+    }
+
+    /// Enables transparent $O(N^2/64)$ `StabilizerSim` execution for Clifford circuits,
+    /// automatically promoting to `StatevectorSim` if a non-Clifford gate is encountered.
+    pub fn with_auto_stabilizer(mut self, enabled: bool) -> Self {
+        self.stab_sim = if enabled {
+            Some(crate::StabilizerSim::new())
+        } else {
+            None
+        };
+        self.clifford_allocs.clear();
+        self.clifford_log.clear();
+        self
+    }
+
+    /// Promotes an active `StabilizerSim` fast-path into `self.sim` (`StatevectorSim`) by replaying
+    /// the recorded Clifford prefix. No-op if already in `StatevectorSim` mode.
+    pub fn promote_to_statevector(&mut self) {
+        if self.stab_sim.take().is_none() {
+            return;
+        }
+        let allocs = std::mem::take(&mut self.clifford_allocs);
+        for (w, is_anc) in allocs {
+            self.sim.allocate_wire(w, is_anc);
+        }
+        let ops = std::mem::take(&mut self.clifford_log);
+        for op in ops {
+            match op {
+                CliffordLogOp::Gate1Q(kind, t) => {
+                    self.sim.apply_gate_fused_idx(&kind, 0, t);
+                }
+                CliffordLogOp::Cx(c, t) => {
+                    self.sim.apply_gate_fused_idx(&MirGateKind::X, 1usize << c, t);
+                }
+                CliffordLogOp::Cz(c, t) => {
+                    self.sim.apply_gate_fused_idx(&MirGateKind::Z, 1usize << c, t);
+                }
+                CliffordLogOp::Swap(a, b) => {
+                    self.sim.apply_swap_idx(0, a, b);
+                }
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn q_apply_gate_idx(&mut self, kind: &MirGateKind, ctrl_mask: usize, t_idx: usize) {
+        if let Some(ref mut stab) = self.stab_sim {
+            if stab.try_apply_clifford_idx(kind, ctrl_mask, t_idx) {
+                match ctrl_mask.count_ones() {
+                    0 => self.clifford_log.push(CliffordLogOp::Gate1Q(kind.clone(), t_idx)),
+                    1 => {
+                        let c = ctrl_mask.trailing_zeros() as usize;
+                        if matches!(kind, MirGateKind::X) {
+                            self.clifford_log.push(CliffordLogOp::Cx(c, t_idx));
+                        } else {
+                            self.clifford_log.push(CliffordLogOp::Cz(c, t_idx));
+                        }
+                    }
+                    _ => {}
+                }
+                return;
+            }
+            self.promote_to_statevector();
+        }
+        self.sim.apply_gate_fused_idx(kind, ctrl_mask, t_idx);
+    }
+
+    /// Direct 2-qubit controlled gate (`CX`/`CZ`) supporting >64 qubits in `StabilizerSim` without bitmask overflow.
+    #[inline]
+    pub(crate) fn q_apply_2q_ctrl_idx(
+        &mut self,
+        kind: &MirGateKind,
+        base_cm: usize,
+        ctrl_idx: usize,
+        t_idx: usize,
+    ) {
+        if let Some(ref mut stab) = self.stab_sim {
+            if base_cm == 0 {
+                match kind {
+                    MirGateKind::X => {
+                        stab.cx(ctrl_idx, t_idx);
+                        self.clifford_log.push(CliffordLogOp::Cx(ctrl_idx, t_idx));
+                        return;
+                    }
+                    MirGateKind::Z => {
+                        stab.h(t_idx);
+                        stab.cx(ctrl_idx, t_idx);
+                        stab.h(t_idx);
+                        self.clifford_log.push(CliffordLogOp::Cz(ctrl_idx, t_idx));
+                        return;
+                    }
+                    _ => {}
+                }
+            }
+            self.promote_to_statevector();
+        }
+        let cm = base_cm | (1usize << ctrl_idx);
+        self.sim.apply_gate_fused_idx(kind, cm, t_idx);
+    }
+
+    #[inline]
+    pub(crate) fn q_apply_swap_idx(&mut self, ctrl_mask: usize, t0: usize, t1: usize) {
+        if let Some(ref mut stab) = self.stab_sim {
+            if ctrl_mask == 0 {
+                stab.swap(t0, t1);
+                self.clifford_log.push(CliffordLogOp::Swap(t0, t1));
+                return;
+            }
+            self.promote_to_statevector();
+        }
+        self.sim.apply_swap_idx(ctrl_mask, t0, t1);
+    }
+
+    #[inline]
+    pub(crate) fn q_prob_zero_idx(&mut self, idx: usize) -> f64 {
+        if let Some(ref stab) = self.stab_sim {
+            return stab.prob_zero_idx(idx);
+        }
+        self.sim.flush_all_1q();
+        self.sim.prob_zero_idx(idx)
+    }
+
+    #[inline]
+    pub(crate) fn q_measure_wire(&mut self, w: &QubitWire) -> u8 {
+        if let Some(ref mut stab) = self.stab_sim {
+            stab.allocate_wire(w.clone(), false);
+            return stab.measure(w);
+        }
+        self.sim.flush_all_1q();
+        self.sim.measure_wire(w)
+    }
+
+    #[inline]
+    pub(crate) fn recording_is_empty(&self) -> bool {
+        self.recording_stack.is_empty()
+    }
+
+    #[inline]
+    pub(crate) fn active_ctrl_mask(&self) -> usize {
+        self.active_ctrl_mask
+    }
+
+    #[inline]
+    pub(crate) fn set_active_ctrl_mask(&mut self, mask: usize) {
+        self.active_ctrl_mask = mask;
+    }
+
+    #[inline]
+    pub(crate) fn elem_gc_handle_pub(&mut self, v: &VmVal) -> Option<GcHandle> {
+        self.elem_gc_handle(v)
+    }
+
+    #[inline]
+    pub(crate) fn exec_direct_1q_gate(&mut self, kind: &MirGateKind, q: &VmVal) {
+        if self.recording_stack.is_empty() {
+            if let VmVal::QReg {
+                width, phys_base, ..
+            } = q
+            {
+                if *phys_base != PHYS_UNMAPPED {
+                    let base = *phys_base as usize;
+                    let w = *width as usize;
+                    let cm = self.active_ctrl_mask;
+                    for b in 0..w {
+                        self.q_apply_gate_idx(kind, cm, base + b);
+                    }
+                    return;
+                }
+            }
+        }
+        let stmts: Vec<MirStmt> = q
+            .wires()
+            .into_iter()
+            .map(|w| MirStmt::Gate {
+                kind: kind.clone(),
+                controls: vec![],
+                targets: vec![w],
+            })
+            .collect();
+        self.emit_or_exec_mir(stmts);
+    }
+
+    #[inline]
+    pub(crate) fn exec_direct_2q_gate(&mut self, kind: &MirGateKind, cq: &VmVal, tq: &VmVal) {
+        if self.recording_stack.is_empty() {
+            if let (
+                VmVal::QReg {
+                    width: cw,
+                    phys_base: cb,
+                    ..
+                },
+                VmVal::QReg {
+                    width: tw,
+                    phys_base: tb,
+                    ..
+                },
+            ) = (cq, tq)
+            {
+                if *cb != PHYS_UNMAPPED && *tb != PHYS_UNMAPPED {
+                    let n = (*cw).min(*tw) as usize;
+                    let base_cm = self.active_ctrl_mask;
+                    for b in 0..n {
+                        self.q_apply_2q_ctrl_idx(kind, base_cm, *cb as usize + b, *tb as usize + b);
+                    }
+                    return;
+                }
+            }
+        }
+        let cw = cq.wires();
+        let tw = tq.wires();
+        let stmts: Vec<MirStmt> = cw
+            .into_iter()
+            .zip(tw)
+            .map(|(c, t)| MirStmt::Gate {
+                kind: kind.clone(),
+                controls: vec![c],
+                targets: vec![t],
+            })
+            .collect();
+        self.emit_or_exec_mir(stmts);
     }
 
     pub fn with_args(mut self, args: Vec<String>) -> Self {
@@ -311,42 +712,59 @@ impl QGoVM {
         self
     }
 
-    fn alloc_slice_val(&mut self, elems: Vec<VmVal>) -> VmVal {
-        let mut child_handles = Vec::with_capacity(elems.len());
-        for e in &elems {
-            if let Some(h) = e.gc_handle() {
-                child_handles.push(Some(h));
-            } else if let VmVal::Str(s) = e {
-                if !s.is_empty() {
-                    child_handles.push(Some(self.gc.alloc_str(s)));
-                } else {
-                    child_handles.push(None);
-                }
+    #[inline]
+    fn elem_gc_handle(&mut self, v: &VmVal) -> Option<GcHandle> {
+        if let Some(h) = v.gc_handle() {
+            Some(h)
+        } else if let VmVal::Str(s) = v {
+            if !s.is_empty() {
+                Some(self.gc.alloc_str(s.as_str()))
             } else {
-                child_handles.push(None);
+                None
             }
+        } else {
+            None
         }
-        let h = self.gc.alloc_slice(child_handles, 8);
-        VmVal::Slice(elems, Some(h))
     }
 
-    fn alloc_struct_val(&mut self, name: String, fields: HashMap<String, VmVal>) -> VmVal {
-        let mut field_handles = HashMap::new();
-        for (k, v) in &fields {
-            if let Some(h) = v.gc_handle() {
-                field_handles.insert(k.clone(), Some(h));
-            } else if let VmVal::Str(s) = v {
-                if !s.is_empty() {
-                    field_handles.insert(k.clone(), Some(self.gc.alloc_str(s)));
-                } else {
-                    field_handles.insert(k.clone(), None);
-                }
-            } else {
-                field_handles.insert(k.clone(), None);
-            }
+    pub(crate) fn alloc_slice_val(&mut self, elems: Vec<VmVal>) -> VmVal {
+        let mut child_handles = Vec::with_capacity(elems.len());
+        for e in &elems {
+            let ch = self.elem_gc_handle(e);
+            child_handles.push(ch);
         }
-        let h = self.gc.alloc_struct(&name, field_handles, 16);
-        VmVal::Struct(name, fields, Some(h))
+        let h = self.gc.alloc_slice(child_handles, 8);
+        VmVal::Slice(Arc::new(SliceObj { elems, gc: Some(h) }))
+    }
+
+    pub(crate) fn alloc_struct_val_indexed(
+        &mut self,
+        layout: Arc<StructLayout>,
+        fields: Vec<VmVal>,
+    ) -> VmVal {
+        let mut field_handles = Vec::with_capacity(fields.len());
+        for v in &fields {
+            let ch = self.elem_gc_handle(v);
+            field_handles.push(ch);
+        }
+        let h = self
+            .gc
+            .alloc_struct_indexed(Arc::clone(&layout.name), field_handles, 16);
+        VmVal::Struct(Arc::new(StructObj {
+            layout,
+            fields,
+            gc: Some(h),
+        }))
+    }
+
+    fn get_or_create_layout(&mut self, name: &str, field_names: Vec<String>) -> Arc<StructLayout> {
+        if let Some(layout) = self.struct_layouts.get(name) {
+            return Arc::clone(layout);
+        }
+        let layout = StructLayout::new(Arc::<str>::from(name), field_names);
+        self.struct_layouts
+            .insert(name.to_owned(), Arc::clone(&layout));
+        layout
     }
 
     /// Runs a Tri-Color Mark-and-Sweep GC cycle using all active call frames, `current_vars`,
@@ -364,6 +782,9 @@ impl QGoVM {
             for v in frame.values() {
                 v.collect_gc_roots(&mut roots);
             }
+        }
+        for v in &self.bc_stack {
+            v.collect_gc_roots(&mut roots);
         }
         for v in current_vars.values() {
             v.collect_gc_roots(&mut roots);
@@ -386,15 +807,18 @@ impl QGoVM {
                     self.consts.insert(c.name.clone(), val);
                 }
                 TopLevelDecl::Struct(s) => {
-                    let fields = s
+                    let fields: Vec<(String, TypeExpr)> = s
                         .fields
                         .iter()
                         .map(|f| (f.name.clone(), f.ty.clone()))
                         .collect();
+                    let field_names: Vec<String> = fields.iter().map(|(n, _)| n.clone()).collect();
+                    let layout = StructLayout::new(Arc::<str>::from(s.name.as_str()), field_names);
+                    self.struct_layouts.insert(s.name.clone(), layout);
                     self.structs.insert(s.name.clone(), fields);
                 }
                 TopLevelDecl::Func(f) => {
-                    self.funcs.insert(f.name.clone(), f.clone());
+                    self.funcs.insert(f.name.clone(), Arc::new(f.clone()));
                 }
                 TopLevelDecl::TypeAlias(_) | TopLevelDecl::Interface(_) => {}
             }
@@ -413,8 +837,8 @@ impl QGoVM {
             | TypeExpr::Rune => VmVal::Int(0),
             TypeExpr::Float32 | TypeExpr::Float64 => VmVal::Float(0.0),
             TypeExpr::Complex128 => VmVal::Complex(0.0, 0.0),
-            TypeExpr::StringTy => VmVal::Str(String::new()),
-            TypeExpr::Map(_, _) => VmVal::Map(HashMap::new()),
+            TypeExpr::StringTy => VmVal::str_val(""),
+            TypeExpr::Map(_, _) => VmVal::Map(Arc::new(HashMap::new())),
             TypeExpr::Slice(_) => self.alloc_slice_val(Vec::new()),
             TypeExpr::Array(c, inner) => {
                 let n = c.resolve_static(&self.const_uints).unwrap_or(0);
@@ -425,13 +849,26 @@ impl QGoVM {
                 self.alloc_slice_val(elems)
             }
             TypeExpr::Named(sname) => {
-                let mut map = HashMap::new();
-                if let Some(fields) = self.structs.get(sname).cloned() {
-                    for (fname, fty) in &fields {
-                        map.insert(fname.clone(), self.default_val_for_type(fty));
+                if let Some(decl_fields) = self.structs.get(sname).cloned() {
+                    let layout = self
+                        .struct_layouts
+                        .get(sname)
+                        .cloned()
+                        .unwrap_or_else(|| {
+                            StructLayout::new(
+                                Arc::<str>::from(sname.as_str()),
+                                decl_fields.iter().map(|(n, _)| n.clone()).collect(),
+                            )
+                        });
+                    let mut vals = Vec::with_capacity(decl_fields.len());
+                    for (_, fty) in &decl_fields {
+                        vals.push(self.default_val_for_type(fty));
                     }
+                    self.alloc_struct_val_indexed(layout, vals)
+                } else {
+                    let layout = self.get_or_create_layout(sname, Vec::new());
+                    self.alloc_struct_val_indexed(layout, Vec::new())
                 }
-                self.alloc_struct_val(sname.clone(), map)
             }
             _ => VmVal::Void,
         }
@@ -441,6 +878,7 @@ impl QGoVM {
         let reg_name = format!("{}_{}", prefix, self.next_qreg_id);
         self.next_qreg_id += 1;
         let w = width.max(1);
+        let mut phys_base = PHYS_UNMAPPED;
         if is_ancilla && !self.recording_stack.is_empty() {
             if let Some(buf) = self.recording_stack.last_mut() {
                 buf.push(MirStmt::QAlloc {
@@ -449,16 +887,44 @@ impl QGoVM {
                     is_ancilla: true,
                 });
             }
-        } else {
+        } else if let Some(ref mut stab) = self.stab_sim {
+            let mut contiguous = true;
+            let mut first = 0usize;
             for b in 0..w {
-                self.sim
+                let wire = QubitWire::new(reg_name.clone(), b);
+                let idx = stab.allocate_wire(wire.clone(), is_ancilla);
+                self.clifford_allocs.push((wire, is_ancilla));
+                if b == 0 {
+                    first = idx;
+                } else if idx != first + b {
+                    contiguous = false;
+                }
+            }
+            if contiguous {
+                phys_base = first as u32;
+            }
+        } else {
+            let mut contiguous = true;
+            let mut first = 0usize;
+            for b in 0..w {
+                let idx = self
+                    .sim
                     .allocate_wire(QubitWire::new(reg_name.clone(), b), is_ancilla);
+                if b == 0 {
+                    first = idx;
+                } else if idx != first + b {
+                    contiguous = false;
+                }
+            }
+            if contiguous {
+                phys_base = first as u32;
             }
         }
         VmVal::QReg {
-            reg: reg_name,
+            reg: Arc::new(reg_name),
             offset: 0,
-            width: w,
+            width: w as u32,
+            phys_base,
         }
     }
 
@@ -466,6 +932,7 @@ impl QGoVM {
         if let Some(buf) = self.recording_stack.last_mut() {
             buf.extend(stmts);
         } else {
+            self.promote_to_statevector();
             let flat = flatten_conjugates(&stmts);
             self.sim.execute_stmts(&flat);
         }
@@ -473,7 +940,9 @@ impl QGoVM {
 
     /// Executes `main()` if defined in the loaded module.
     pub fn run_main(&mut self) -> Result<VmVal, String> {
-        self.call_function("main", Vec::new())
+        let res = self.call_function("main", Vec::new());
+        self.sim.flush_all_1q();
+        res
     }
 
     /// Calls a function by name with evaluated arguments.
@@ -483,6 +952,32 @@ impl QGoVM {
         let Some(func) = self.funcs.get(name).cloned() else {
             return Err(format!("undefined function `{}`", name));
         };
+
+        // Fast-path: execute compiled slot-based bytecode when not recording MIR (`adj`/`ctrl`)
+        if self.use_bytecode && self.recording_stack.is_empty() {
+            self.ensure_bytecode_compiled();
+            if let Some(&fid) = self.bytecode.func_ids.get(name) {
+                let fid_usize = fid as usize;
+                let cf = &self.bytecode.funcs[fid_usize];
+                if !cf.is_fallback_ast && cf.ast_ptr == Arc::as_ptr(&func) as usize {
+                    let mut init_args = Vec::with_capacity(func.params.len());
+                    for (idx, param) in func.params.iter().enumerate() {
+                        let val = if let Some(v) = args.get(idx) {
+                            v.clone()
+                        } else if param.ty.is_quantum() {
+                            let w = self.type_qubit_width(&param.ty);
+                            self.alloc_quantum_reg(&param.name, w, false)
+                        } else {
+                            self.default_val_for_type(&param.ty)
+                        };
+                        init_args.push(val);
+                    }
+                    let res = self.exec_bytecode(fid_usize, init_args);
+                    self.sim.flush_all_1q();
+                    return res;
+                }
+            }
+        }
 
         let mut vars: HashMap<String, VmVal> = HashMap::new();
         for (idx, param) in func.params.iter().enumerate() {
@@ -531,6 +1026,7 @@ impl QGoVM {
             let empty_vars = HashMap::new();
             self.collect_gc_roots_and_sweep(&empty_vars, Some(&ret_val));
         }
+        self.sim.flush_all_1q();
 
         Ok(ret_val)
     }
@@ -584,6 +1080,7 @@ impl QGoVM {
                 if let Some(tname) = target {
                     if let Some(tval) = vars.get(tname) {
                         if self.recording_stack.is_empty() {
+                            self.sim.flush_all_1q();
                             for w in tval.wires() {
                                 let p0 = self.sim.prob_zero(&w);
                                 if (1.0 - p0).abs() >= 1e-12 {
@@ -597,8 +1094,8 @@ impl QGoVM {
                         } else if let VmVal::QReg { reg, width, .. } = tval {
                             if let Some(buf) = self.recording_stack.last_mut() {
                                 buf.push(MirStmt::QFree {
-                                    reg: reg.clone(),
-                                    size: *width,
+                                    reg: reg.as_ref().clone(),
+                                    size: *width as usize,
                                 });
                             }
                         }
@@ -652,8 +1149,69 @@ impl QGoVM {
                 Ok(FlowSignal::None)
             }
             Stmt::Assign { target, value, .. } => {
-                // Check for quantum in-place arithmetic `b += a`, `b -= a`, `b ^= a`
+                // Fast-path 1: In-place CoW `s = append(s, elem...)` in O(1) amortized time!
                 if let Expr::Ident(tname, _) = target {
+                    if let Expr::Call { callee, args, .. } = value {
+                        if callee == "append" && !args.is_empty() {
+                            if let Expr::Ident(aname, _) = &args[0] {
+                                if aname == tname && matches!(vars.get(tname), Some(VmVal::Slice(_))) {
+                                    let mut new_elems = Vec::with_capacity(args.len() - 1);
+                                    for a in &args[1..] {
+                                        new_elems.push(self.eval_expr(a, vars)?);
+                                    }
+                                    if let Some(VmVal::Slice(mut slice_arc)) = vars.remove(tname) {
+                                        let is_unique = Arc::strong_count(&slice_arc) == 1;
+                                        if is_unique {
+                                            let slice_obj = Arc::make_mut(&mut slice_arc);
+                                            let gc_h = slice_obj.gc;
+                                            for elem in new_elems {
+                                                let ch = self.elem_gc_handle(&elem);
+                                                if let Some(h) = gc_h {
+                                                    self.gc.push_slice_child(h, ch);
+                                                }
+                                                slice_obj.elems.push(elem);
+                                            }
+                                            vars.insert(tname.clone(), VmVal::Slice(slice_arc));
+                                        } else {
+                                            let mut v = slice_arc.elems.clone();
+                                            v.extend(new_elems);
+                                            let next = self.alloc_slice_val(v);
+                                            vars.insert(tname.clone(), next);
+                                        }
+                                        return Ok(FlowSignal::None);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    // Fast-path 2: In-place CoW `s = s + rhs` string append in O(1) amortized time!
+                    if let Expr::Binary {
+                        op: BinOp::Add,
+                        lhs,
+                        rhs,
+                        ..
+                    } = value
+                    {
+                        if let Expr::Ident(lname, _) = lhs.as_ref() {
+                            if lname == tname && matches!(vars.get(tname), Some(VmVal::Str(_))) {
+                                let rval = self.eval_expr(rhs, vars)?;
+                                if let VmVal::Str(r_arc) = rval {
+                                    if let Some(VmVal::Str(mut l_arc)) = vars.remove(tname) {
+                                        Arc::make_mut(&mut l_arc).push_str(r_arc.as_str());
+                                        vars.insert(tname.clone(), VmVal::Str(l_arc));
+                                        return Ok(FlowSignal::None);
+                                    }
+                                } else {
+                                    let lval = vars.get(tname).cloned().unwrap_or(VmVal::Void);
+                                    let li = lval.as_int();
+                                    let ri = rval.as_int();
+                                    vars.insert(tname.clone(), VmVal::Int(li.wrapping_add(ri)));
+                                    return Ok(FlowSignal::None);
+                                }
+                            }
+                        }
+                    }
+                    // Check for quantum in-place arithmetic `b += a`, `b -= a`, `b ^= a`
                     if let Some(VmVal::QReg { .. }) = vars.get(tname) {
                         if let Expr::Binary { op, lhs, rhs, .. } = value {
                             let other_expr = match (lhs.as_ref(), rhs.as_ref()) {
@@ -676,8 +1234,8 @@ impl QGoVM {
             }
             Stmt::MultiDecl { names, init, .. } => {
                 let val = self.eval_expr(init, vars)?;
-                let elems = match val {
-                    VmVal::Tuple(v) => v,
+                let elems: Vec<VmVal> = match val {
+                    VmVal::Tuple(v) => v.as_ref().clone(),
                     other => vec![other],
                 };
                 for (i, name) in names.iter().enumerate() {
@@ -691,8 +1249,8 @@ impl QGoVM {
             }
             Stmt::MultiAssign { targets, value, .. } => {
                 let val = self.eval_expr(value, vars)?;
-                let elems = match val {
-                    VmVal::Tuple(v) => v,
+                let elems: Vec<VmVal> = match val {
+                    VmVal::Tuple(v) => v.as_ref().clone(),
                     other => vec![other],
                 };
                 for (i, target) in targets.iter().enumerate() {
@@ -732,8 +1290,8 @@ impl QGoVM {
                         for a in args {
                             ea.push(self.eval_expr(a, vars)?);
                         }
-                        let fname = if let VmVal::Struct(sname, _, _) = &recv {
-                            format!("{}__{}", sname, method)
+                        let fname = if let VmVal::Struct(st) = &recv {
+                            format!("{}__{}", st.layout.name, method)
                         } else {
                             method.clone()
                         };
@@ -746,8 +1304,12 @@ impl QGoVM {
                     consts: self.consts.clone(),
                     const_uints: self.const_uints.clone(),
                     structs: self.structs.clone(),
+                    struct_layouts: self.struct_layouts.clone(),
                     funcs: self.funcs.clone(),
                     sim: StatevectorSim::new(),
+                    stab_sim: None,
+                    clifford_allocs: Vec::new(),
+                    clifford_log: Vec::new(),
                     gc: ClassicalHeapGC::new(),
                     net: Arc::clone(&self.net),
                     call_frame_stack: Vec::new(),
@@ -757,19 +1319,19 @@ impl QGoVM {
                     active_panic: None,
                     next_qreg_id: 0,
                     recording_stack: Vec::new(),
+                    active_ctrl_mask: 0,
                     defer_stack: Vec::new(),
+                    bytecode: Arc::clone(&self.bytecode),
+                    bc_stack: Vec::with_capacity(128),
+                    use_bytecode: self.use_bytecode,
                 };
                 thread::spawn(move || {
-                    if let Some(VmVal::Closure {
-                        params,
-                        body,
-                        mut env,
-                    }) = closure_opt
-                    {
-                        for (p, v) in params.iter().zip(eval_args.into_iter()) {
+                    if let Some(VmVal::Closure(clos)) = closure_opt {
+                        let mut env = clos.env.clone();
+                        for (p, v) in clos.params.iter().zip(eval_args.into_iter()) {
                             env.insert(p.clone(), v);
                         }
-                        let _ = child_vm.exec_block(&body, &mut env);
+                        let _ = child_vm.exec_block(&clos.body, &mut env);
                     } else {
                         let _ = child_vm.call_function(&callee_name, eval_args);
                     }
@@ -910,16 +1472,17 @@ impl QGoVM {
             } => {
                 let iter_val = self.eval_expr(iter, vars)?;
                 let pairs: Vec<(VmVal, VmVal)> = match iter_val {
-                    VmVal::Slice(items, _) => items
-                        .into_iter()
+                    VmVal::Slice(s) => s
+                        .elems
+                        .iter()
                         .enumerate()
-                        .map(|(i, v)| (VmVal::Int(i as i64), v))
+                        .map(|(i, v)| (VmVal::Int(i as i64), v.clone()))
                         .collect(),
                     VmVal::Map(entries) => {
-                        let mut kvs: Vec<_> = entries.into_iter().collect();
+                        let mut kvs: Vec<_> = entries.iter().collect();
                         kvs.sort_by(|(a, _), (b, _)| a.cmp(b));
                         kvs.into_iter()
-                            .map(|(k, v)| (VmVal::Str(k), v))
+                            .map(|(k, v)| (VmVal::str_val(k.clone()), v.clone()))
                             .collect()
                     }
                     VmVal::Str(s) => s
@@ -927,14 +1490,24 @@ impl QGoVM {
                         .enumerate()
                         .map(|(i, ch)| (VmVal::Int(i as i64), VmVal::Int(ch as i64)))
                         .collect(),
-                    VmVal::QReg { reg, offset, width } => (0..width)
+                    VmVal::QReg {
+                        reg,
+                        offset,
+                        width,
+                        phys_base,
+                    } => (0..width)
                         .map(|i| {
                             (
                                 VmVal::Int(i as i64),
                                 VmVal::QReg {
-                                    reg: reg.clone(),
+                                    reg: Arc::clone(&reg),
                                     offset: offset + i,
                                     width: 1,
+                                    phys_base: if phys_base != PHYS_UNMAPPED {
+                                        phys_base + i
+                                    } else {
+                                        PHYS_UNMAPPED
+                                    },
                                 },
                             )
                         })
@@ -1086,30 +1659,104 @@ impl QGoVM {
                 Ok(())
             }
             Expr::FieldAccess { base, field, .. } => {
-                let mut base_val = self.eval_expr(base, vars)?;
-                if let VmVal::Struct(_, ref mut fields, handle_opt) = base_val {
-                    if let Some(h) = handle_opt {
-                        self.gc.set_struct_field(h, field, new_val.gc_handle());
+                // Fast-path: mutate local struct variable in-place when uniquely owned!
+                if let Expr::Ident(bname, _) = base.as_ref() {
+                    if let Some(VmVal::Struct(mut st_arc)) = vars.remove(bname) {
+                        let st = Arc::make_mut(&mut st_arc);
+                        if let Some(&fidx) = st.layout.field_index.get(field) {
+                            if let Some(h) = st.gc {
+                                self.gc.set_struct_field_idx(h, fidx, new_val.gc_handle());
+                            }
+                            if fidx < st.fields.len() {
+                                st.fields[fidx] = new_val;
+                            }
+                        } else {
+                            // Dynamic field extension
+                            let mut names = st.layout.field_names.clone();
+                            names.push(field.clone());
+                            let new_layout = StructLayout::new(Arc::clone(&st.layout.name), names);
+                            let fidx = st.fields.len();
+                            if let Some(h) = st.gc {
+                                self.gc.set_struct_field_idx(h, fidx, new_val.gc_handle());
+                            }
+                            st.layout = new_layout;
+                            st.fields.push(new_val);
+                        }
+                        vars.insert(bname.clone(), VmVal::Struct(st_arc));
+                        return Ok(());
                     }
-                    fields.insert(field.clone(), new_val);
+                }
+                let mut base_val = self.eval_expr(base, vars)?;
+                if let VmVal::Struct(ref mut st_arc) = base_val {
+                    let st = Arc::make_mut(st_arc);
+                    if let Some(&fidx) = st.layout.field_index.get(field) {
+                        if let Some(h) = st.gc {
+                            self.gc.set_struct_field_idx(h, fidx, new_val.gc_handle());
+                        }
+                        if fidx < st.fields.len() {
+                            st.fields[fidx] = new_val;
+                        }
+                    } else {
+                        let mut names = st.layout.field_names.clone();
+                        names.push(field.clone());
+                        let new_layout = StructLayout::new(Arc::clone(&st.layout.name), names);
+                        let fidx = st.fields.len();
+                        if let Some(h) = st.gc {
+                            self.gc.set_struct_field_idx(h, fidx, new_val.gc_handle());
+                        }
+                        st.layout = new_layout;
+                        st.fields.push(new_val);
+                    }
                 }
                 self.assign_lvalue(base, base_val, vars)
             }
             Expr::Index { base, index, .. } => {
                 let idx_val = self.eval_expr(index, vars)?;
+                // Fast-path: mutate local slice/map variable in-place when uniquely owned!
+                if let Expr::Ident(bname, _) = base.as_ref() {
+                    if let Some(mut base_val) = vars.remove(bname) {
+                        match base_val {
+                            VmVal::Slice(ref mut s_arc) => {
+                                let idx = idx_val.as_int().max(0) as usize;
+                                let s = Arc::make_mut(s_arc);
+                                if idx < s.elems.len() {
+                                    if let Some(h) = s.gc {
+                                        self.gc.set_slice_elem(h, idx, new_val.gc_handle());
+                                    }
+                                    s.elems[idx] = new_val;
+                                }
+                            }
+                            VmVal::Map(ref mut m_arc) => {
+                                let key = idx_val
+                                    .as_str_ref()
+                                    .map(|s| s.to_owned())
+                                    .unwrap_or_else(|| idx_val.as_str());
+                                Arc::make_mut(m_arc).insert(key, new_val);
+                            }
+                            _ => {}
+                        }
+                        vars.insert(bname.clone(), base_val);
+                        return Ok(());
+                    }
+                }
                 let mut base_val = self.eval_expr(base, vars)?;
                 match base_val {
-                    VmVal::Slice(ref mut elems, handle_opt) => {
+                    VmVal::Slice(ref mut s_arc) => {
                         let idx = idx_val.as_int().max(0) as usize;
-                        if idx < elems.len() {
-                            if let Some(h) = handle_opt {
+                        let s = Arc::make_mut(s_arc);
+                        if idx < s.elems.len() {
+                            if let Some(h) = s.gc {
                                 self.gc.set_slice_elem(h, idx, new_val.gc_handle());
                             }
-                            elems[idx] = new_val;
+                            s.elems[idx] = new_val;
                         }
                     }
-                    VmVal::Map(ref mut entries) => {
-                        entries.insert(idx_val.as_str(), new_val);
+                    VmVal::Map(ref mut m_arc) => {
+                        let key = idx_val
+                            .as_str_ref()
+                            .map(|s| s.to_owned())
+                            .unwrap_or_else(|| idx_val.as_str());
+                        Arc::make_mut(m_arc).insert(key, new_val);
                     }
                     _ => {}
                 }
@@ -1147,7 +1794,7 @@ impl QGoVM {
         else {
             return;
         };
-        let w = (*w_a).min(*w_b).max(1);
+        let w = (*w_a as usize).min(*w_b as usize).max(1);
         let stmts = match op {
             BinOp::Add => match self.synth_mode {
                 SynthMode::Width => synthesize_cuccaro_adder(a_reg, b_reg, w),
@@ -1163,8 +1810,8 @@ impl QGoVM {
             BinOp::BitXor => (0..w)
                 .map(|bit| MirStmt::Gate {
                     kind: MirGateKind::X,
-                    controls: vec![QubitWire::new(a_reg.clone(), bit)],
-                    targets: vec![QubitWire::new(b_reg.clone(), bit)],
+                    controls: vec![QubitWire::new(a_reg.as_ref().clone(), bit)],
+                    targets: vec![QubitWire::new(b_reg.as_ref().clone(), bit)],
                 })
                 .collect(),
             _ => Vec::new(),
@@ -1193,12 +1840,13 @@ impl QGoVM {
         };
         let VmVal::QReg {
             reg: lhs_reg,
-            width,
+            width: width_u32,
             ..
         } = lhs_q
         else {
             return Ok(());
         };
+        let width = width_u32 as usize;
         let rhs_val = self.eval_expr(rhs, vars)?;
 
         let flag_q = self.alloc_quantum_reg("__qif_flag", 1, true);
@@ -1218,8 +1866,8 @@ impl QGoVM {
             for bit in 0..width {
                 compute.push(MirStmt::Gate {
                     kind: MirGateKind::X,
-                    controls: vec![QubitWire::new(reg.clone(), bit)],
-                    targets: vec![QubitWire::new(lhs_reg.clone(), bit)],
+                    controls: vec![QubitWire::new(reg.as_ref().clone(), bit)],
+                    targets: vec![QubitWire::new(lhs_reg.as_ref().clone(), bit)],
                 });
             }
         }
@@ -1244,12 +1892,12 @@ impl QGoVM {
                     compute.push(MirStmt::Gate {
                         kind: MirGateKind::X,
                         controls: vec![],
-                        targets: vec![QubitWire::new(lhs_reg.clone(), bit)],
+                        targets: vec![QubitWire::new(lhs_reg.as_ref().clone(), bit)],
                     });
                 }
             }
             let ctrls: Vec<QubitWire> = (0..width)
-                .map(|b| QubitWire::new(lhs_reg.clone(), b))
+                .map(|b| QubitWire::new(lhs_reg.as_ref().clone(), b))
                 .collect();
             compute.push(MirStmt::Gate {
                 kind: MirGateKind::X,
@@ -1261,7 +1909,7 @@ impl QGoVM {
                     compute.push(MirStmt::Gate {
                         kind: MirGateKind::X,
                         controls: vec![],
-                        targets: vec![QubitWire::new(lhs_reg.clone(), bit)],
+                        targets: vec![QubitWire::new(lhs_reg.as_ref().clone(), bit)],
                     });
                 }
             }
@@ -1301,11 +1949,11 @@ impl QGoVM {
                 } else if let Some(c) = self.consts.get(name) {
                     Ok(c.clone())
                 } else if let Some(f) = self.funcs.get(name) {
-                    Ok(VmVal::Closure {
+                    Ok(VmVal::Closure(Arc::new(ClosureObj {
                         params: f.params.iter().map(|p| p.name.clone()).collect(),
                         body: f.body.clone(),
                         env: HashMap::new(),
-                    })
+                    })))
                 } else {
                     Err(format!("undefined variable `{}`", name))
                 }
@@ -1313,53 +1961,70 @@ impl QGoVM {
             Expr::IntLit(n, _) => Ok(VmVal::Int(*n)),
             Expr::FloatLit(s, _) => Ok(VmVal::Float(s.parse::<f64>().unwrap_or(0.0))),
             Expr::BoolLit(b, _) => Ok(VmVal::Bool(*b)),
-            Expr::StringLit(s, _) => Ok(VmVal::Str(s.clone())),
+            Expr::StringLit(s, _) => Ok(VmVal::str_val(s.clone())),
             Expr::NilLit(_) => Ok(VmVal::Void),
             Expr::MapLit { entries, .. } => {
-                let mut m = HashMap::new();
+                let mut m = HashMap::with_capacity(entries.len());
                 for (k, v) in entries {
                     let kv = self.eval_expr(k, vars)?.as_str();
                     let vv = self.eval_expr(v, vars)?;
                     m.insert(kv, vv);
                 }
-                Ok(VmVal::Map(m))
+                Ok(VmVal::Map(Arc::new(m)))
             }
             Expr::TupleLit { elems, .. } => {
                 let mut out = Vec::with_capacity(elems.len());
                 for e in elems {
                     out.push(self.eval_expr(e, vars)?);
                 }
-                Ok(VmVal::Tuple(out))
+                Ok(VmVal::Tuple(Arc::new(out)))
             }
-            Expr::FuncLit { params, body, .. } => Ok(VmVal::Closure {
+            Expr::FuncLit { params, body, .. } => Ok(VmVal::Closure(Arc::new(ClosureObj {
                 params: params.iter().map(|p| p.name.clone()).collect(),
                 body: body.clone(),
                 env: vars.clone(),
-            }),
+            }))),
             Expr::StructLit { name, fields, .. } => {
-                let mut map = HashMap::new();
                 if let Some(decl_fields) = self.structs.get(name).cloned() {
-                    for (fname, fty) in &decl_fields {
-                        map.insert(fname.clone(), self.default_val_for_type(fty));
+                    let layout = self
+                        .struct_layouts
+                        .get(name)
+                        .cloned()
+                        .unwrap_or_else(|| {
+                            StructLayout::new(
+                                Arc::<str>::from(name.as_str()),
+                                decl_fields.iter().map(|(n, _)| n.clone()).collect(),
+                            )
+                        });
+                    let mut vals = Vec::with_capacity(decl_fields.len());
+                    for (_, fty) in &decl_fields {
+                        vals.push(self.default_val_for_type(fty));
                     }
-                    for (idx, (k, vexpr)) in fields.iter().enumerate() {
+                    for (k, vexpr) in fields {
                         let val = self.eval_expr(vexpr, vars)?;
-                        if let Some(pos_idx) = k.strip_prefix('_').and_then(|s| s.parse::<usize>().ok()) {
-                            if let Some((actual_name, _)) = decl_fields.get(pos_idx) {
-                                map.insert(actual_name.clone(), val);
+                        if let Some(pos_idx) =
+                            k.strip_prefix('_').and_then(|s| s.parse::<usize>().ok())
+                        {
+                            if pos_idx < vals.len() {
+                                vals[pos_idx] = val;
                                 continue;
                             }
                         }
-                        let _ = idx;
-                        map.insert(k.clone(), val);
+                        if let Some(&fidx) = layout.field_index.get(k) {
+                            vals[fidx] = val;
+                        }
                     }
+                    Ok(self.alloc_struct_val_indexed(layout, vals))
                 } else {
+                    let mut names = Vec::with_capacity(fields.len());
+                    let mut vals = Vec::with_capacity(fields.len());
                     for (k, vexpr) in fields {
-                        let val = self.eval_expr(vexpr, vars)?;
-                        map.insert(k.clone(), val);
+                        names.push(k.clone());
+                        vals.push(self.eval_expr(vexpr, vars)?);
                     }
+                    let layout = StructLayout::new(Arc::<str>::from(name.as_str()), names);
+                    Ok(self.alloc_struct_val_indexed(layout, vals))
                 }
-                Ok(self.alloc_struct_val(name.clone(), map))
             }
             Expr::SliceLit { elems, .. } => {
                 let mut out = Vec::with_capacity(elems.len());
@@ -1385,7 +2050,7 @@ impl QGoVM {
                 let wires = qval.wires();
                 let mut acc = 0i64;
                 for (bit, w) in wires.iter().enumerate() {
-                    let b = self.sim.measure_wire(w);
+                    let b = self.q_measure_wire(w);
                     if b != 0 {
                         acc |= 1i64 << bit;
                     }
@@ -1397,23 +2062,38 @@ impl QGoVM {
                 let idx_val = self.eval_expr(index, vars)?;
                 match bval {
                     VmVal::Map(entries) => {
-                        Ok(entries.get(&idx_val.as_str()).cloned().unwrap_or(VmVal::Void))
+                        let v = if let Some(ks) = idx_val.as_str_ref() {
+                            entries.get(ks).cloned()
+                        } else {
+                            entries.get(&idx_val.as_str()).cloned()
+                        };
+                        Ok(v.unwrap_or(VmVal::Void))
                     }
-                    VmVal::Slice(items, _) => {
+                    VmVal::Slice(s) => {
                         let idx = idx_val.as_int().max(0) as usize;
-                        Ok(items.get(idx).cloned().unwrap_or(VmVal::Void))
+                        Ok(s.elems.get(idx).cloned().unwrap_or(VmVal::Void))
                     }
                     VmVal::Str(s) => {
                         let idx = idx_val.as_int().max(0) as usize;
                         let b = s.as_bytes().get(idx).copied().unwrap_or(0);
                         Ok(VmVal::Int(b as i64))
                     }
-                    VmVal::QReg { reg, offset, .. } => {
-                        let idx = idx_val.as_int().max(0) as usize;
+                    VmVal::QReg {
+                        reg,
+                        offset,
+                        phys_base,
+                        ..
+                    } => {
+                        let idx = idx_val.as_int().max(0) as u32;
                         Ok(VmVal::QReg {
                             reg,
                             offset: offset + idx,
                             width: 1,
+                            phys_base: if phys_base != PHYS_UNMAPPED {
+                                phys_base + idx
+                            } else {
+                                PHYS_UNMAPPED
+                            },
                         })
                     }
                     _ => Ok(VmVal::Void),
@@ -1428,7 +2108,8 @@ impl QGoVM {
                     None => 0,
                 };
                 match bval {
-                    VmVal::Slice(items, _) => {
+                    VmVal::Slice(sl) => {
+                        let items = &sl.elems;
                         let e_idx = match end {
                             Some(ee) => self.eval_expr(ee, vars)?.as_int().max(0) as usize,
                             None => items.len(),
@@ -1444,19 +2125,30 @@ impl QGoVM {
                         };
                         let s = s_idx.min(st.len());
                         let e = e_idx.min(st.len()).max(s);
-                        Ok(VmVal::Str(st[s..e].to_owned()))
+                        Ok(VmVal::str_val(&st[s..e]))
                     }
-                    VmVal::QReg { reg, offset, width } => {
+                    VmVal::QReg {
+                        reg,
+                        offset,
+                        width,
+                        phys_base,
+                    } => {
+                        let w = width as usize;
                         let e_idx = match end {
                             Some(ee) => self.eval_expr(ee, vars)?.as_int().max(0) as usize,
-                            None => width,
+                            None => w,
                         };
-                        let s = s_idx.min(width);
-                        let e = e_idx.min(width).max(s);
+                        let s = s_idx.min(w);
+                        let e = e_idx.min(w).max(s);
                         Ok(VmVal::QReg {
                             reg,
-                            offset: offset + s,
-                            width: e - s,
+                            offset: offset + s as u32,
+                            width: (e - s) as u32,
+                            phys_base: if phys_base != PHYS_UNMAPPED {
+                                phys_base + s as u32
+                            } else {
+                                PHYS_UNMAPPED
+                            },
                         })
                     }
                     other => Ok(other),
@@ -1464,11 +2156,12 @@ impl QGoVM {
             }
             Expr::FieldAccess { base, field, .. } => {
                 let bval = self.eval_expr(base, vars)?;
-                if let VmVal::Struct(_, fields, _) = bval {
-                    Ok(fields.get(field).cloned().unwrap_or(VmVal::Void))
-                } else {
-                    Ok(VmVal::Void)
+                if let VmVal::Struct(st) = bval {
+                    if let Some(&fidx) = st.layout.field_index.get(field) {
+                        return Ok(st.fields.get(fidx).cloned().unwrap_or(VmVal::Void));
+                    }
                 }
+                Ok(VmVal::Void)
             }
             Expr::ChanRecv { chan, .. } => {
                 let cv = self.eval_expr(chan, vars)?;
@@ -1520,13 +2213,16 @@ impl QGoVM {
 
                 match (&l, &r, op) {
                     (VmVal::Str(s1), VmVal::Str(s2), BinOp::Add) => {
-                        return Ok(VmVal::Str(format!("{}{}", s1, s2)));
+                        let mut out = String::with_capacity(s1.len() + s2.len());
+                        out.push_str(s1.as_str());
+                        out.push_str(s2.as_str());
+                        return Ok(VmVal::str_val(out));
                     }
                     (VmVal::Str(s1), VmVal::Str(s2), BinOp::Eq) => {
-                        return Ok(VmVal::Bool(s1 == s2));
+                        return Ok(VmVal::Bool(Arc::ptr_eq(s1, s2) || s1 == s2));
                     }
                     (VmVal::Str(s1), VmVal::Str(s2), BinOp::NotEq) => {
-                        return Ok(VmVal::Bool(s1 != s2));
+                        return Ok(VmVal::Bool(!Arc::ptr_eq(s1, s2) && s1 != s2));
                     }
                     (VmVal::Complex(ar, ai), VmVal::Complex(br, bi), _) => {
                         return Ok(match op {
@@ -1590,6 +2286,75 @@ impl QGoVM {
                 })
             }
             Expr::QuantumMod { kind, expr: inner, .. } => {
+                // Zero-allocation fast path for positive `ctrl(q...) BuiltinGate(...)` when not recording!
+                if self.recording_stack.is_empty() {
+                    let is_direct_gate_call = matches!(
+                        inner.as_ref(),
+                        Expr::Call { callee, .. }
+                            if matches!(
+                                callee.as_str(),
+                                "X" | "NOT"
+                                    | "Y"
+                                    | "Z"
+                                    | "H"
+                                    | "S"
+                                    | "Sdg"
+                                    | "T"
+                                    | "Tdg"
+                                    | "Rx"
+                                    | "Ry"
+                                    | "Rz"
+                                    | "Phase"
+                                    | "P"
+                                    | "CX"
+                                    | "CNOT"
+                                    | "CZ"
+                                    | "CCX"
+                                    | "Toffoli"
+                                    | "CP"
+                                    | "CRz"
+                                    | "Swap"
+                                    | "SWAP"
+                            )
+                    );
+                    if is_direct_gate_call {
+                        if let ModKind::Ctrl(ctrl_exprs) = kind {
+                            let has_neg = ctrl_exprs
+                                .iter()
+                                .any(|ce| matches!(ce, Expr::Unary { op: UnOp::Not, .. }));
+                            if !has_neg {
+                                let mut add_mask = 0usize;
+                                let mut all_mapped = true;
+                                for ce in ctrl_exprs {
+                                    let cv = self.eval_expr(ce, vars)?;
+                                    if let VmVal::QReg {
+                                        width, phys_base, ..
+                                    } = cv
+                                    {
+                                        if phys_base != PHYS_UNMAPPED {
+                                            for b in 0..(width as usize) {
+                                                add_mask |= 1usize << (phys_base as usize + b);
+                                            }
+                                        } else {
+                                            all_mapped = false;
+                                            break;
+                                        }
+                                    } else {
+                                        all_mapped = false;
+                                        break;
+                                    }
+                                }
+                                if all_mapped {
+                                    let prev_mask = self.active_ctrl_mask;
+                                    self.active_ctrl_mask = prev_mask | add_mask;
+                                    let res = self.eval_expr(inner, vars);
+                                    self.active_ctrl_mask = prev_mask;
+                                    return res;
+                                }
+                            }
+                        }
+                    }
+                }
                 self.recording_stack.push(Vec::new());
                 let res = self.eval_expr(inner, vars);
                 let recorded = self.recording_stack.pop().unwrap_or_default();
@@ -1639,10 +2404,15 @@ impl QGoVM {
             Expr::Call { callee, args, .. } | Expr::GenericCall { callee, args, .. } => {
                 // Handle `delete(m, key)` mutating map in-place
                 if callee == "delete" && args.len() == 2 {
-                    let key_s = self.eval_expr(&args[1], vars)?.as_str();
+                    let key_val = self.eval_expr(&args[1], vars)?;
+                    let key_s = key_val
+                        .as_str_ref()
+                        .map(|s| s.to_owned())
+                        .unwrap_or_else(|| key_val.as_str());
                     if let Expr::Ident(mname, _) = &args[0] {
-                        if let Some(VmVal::Map(m)) = vars.get_mut(mname) {
-                            m.remove(&key_s);
+                        if let Some(VmVal::Map(mut m_arc)) = vars.remove(mname) {
+                            Arc::make_mut(&mut m_arc).remove(&key_s);
+                            vars.insert(mname.clone(), VmVal::Map(m_arc));
                         }
                     }
                     return Ok(VmVal::Void);
@@ -1652,16 +2422,12 @@ impl QGoVM {
                     eval_args.push(self.eval_expr(a, vars)?);
                 }
                 // Check if `callee` is a local closure variable
-                if let Some(VmVal::Closure {
-                    params,
-                    body,
-                    mut env,
-                }) = vars.get(callee).cloned()
-                {
-                    for (p, v) in params.iter().zip(eval_args.into_iter()) {
+                if let Some(VmVal::Closure(clos)) = vars.get(callee).cloned() {
+                    let mut env = clos.env.clone();
+                    for (p, v) in clos.params.iter().zip(eval_args.into_iter()) {
                         env.insert(p.clone(), v);
                     }
-                    let sig = self.exec_block(&body, &mut env)?;
+                    let sig = self.exec_block(&clos.body, &mut env)?;
                     return Ok(match sig {
                         FlowSignal::Return(v) => v,
                         _ => VmVal::Void,
@@ -1689,8 +2455,8 @@ impl QGoVM {
                     }
                 }
                 let rval = self.eval_expr(receiver, vars)?;
-                if let VmVal::Struct(sname, _, _) = &rval {
-                    let mangled = format!("{}__{}", sname, method);
+                if let VmVal::Struct(st) = &rval {
+                    let mangled = format!("{}__{}", st.layout.name, method);
                     if self.funcs.contains_key(&mangled) {
                         let mut full_args = vec![rval];
                         full_args.extend(eval_args);
@@ -1726,13 +2492,13 @@ impl QGoVM {
         }
     }
 
-    fn eval_call(
+    pub(crate) fn eval_call(
         &mut self,
         callee: &str,
         args: Vec<VmVal>,
         vars: &HashMap<String, VmVal>,
     ) -> Result<VmVal, String> {
-        // 1. Built-in 1-qubit quantum gates (with slice broadcast)
+        // 1. Built-in 1-qubit quantum gates (with direct physical-index fast path)
         let one_q = match callee {
             "X" | "NOT" => Some(MirGateKind::X),
             "Y" => Some(MirGateKind::Y),
@@ -1746,6 +2512,22 @@ impl QGoVM {
         };
         if let Some(kind) = one_q {
             if let Some(q) = args.first() {
+                if self.recording_stack.is_empty() {
+                    if let VmVal::QReg {
+                        width, phys_base, ..
+                    } = q
+                    {
+                        if *phys_base != PHYS_UNMAPPED {
+                            let base = *phys_base as usize;
+                            let w = *width as usize;
+                            let cm = self.active_ctrl_mask;
+                            for b in 0..w {
+                                self.q_apply_gate_idx(&kind, cm, base + b);
+                            }
+                            return Ok(VmVal::Void);
+                        }
+                    }
+                }
                 let stmts: Vec<MirStmt> = q
                     .wires()
                     .into_iter()
@@ -1769,6 +2551,22 @@ impl QGoVM {
                 "Rz" => MirGateKind::Rz(theta),
                 _ => MirGateKind::Phase(theta),
             };
+            if self.recording_stack.is_empty() {
+                if let VmVal::QReg {
+                    width, phys_base, ..
+                } = &args[1]
+                {
+                    if *phys_base != PHYS_UNMAPPED {
+                        let base = *phys_base as usize;
+                        let w = *width as usize;
+                        let cm = self.active_ctrl_mask;
+                        for b in 0..w {
+                            self.q_apply_gate_idx(&kind, cm, base + b);
+                        }
+                        return Ok(VmVal::Void);
+                    }
+                }
+            }
             let stmts: Vec<MirStmt> = args[1]
                 .wires()
                 .into_iter()
@@ -1785,12 +2583,38 @@ impl QGoVM {
         // 3. Controlled phase CP, CRz
         if matches!(callee, "CP" | "CRz") && args.len() == 3 {
             let theta = args[0].as_float();
-            let ctrls = args[1].wires();
             let kind = if callee == "CRz" {
                 MirGateKind::Rz(theta)
             } else {
                 MirGateKind::Phase(theta)
             };
+            if self.recording_stack.is_empty() {
+                if let (
+                    VmVal::QReg {
+                        width: cw,
+                        phys_base: cb,
+                        ..
+                    },
+                    VmVal::QReg {
+                        width: tw,
+                        phys_base: tb,
+                        ..
+                    },
+                ) = (&args[1], &args[2])
+                {
+                    if *cb != PHYS_UNMAPPED && *tb != PHYS_UNMAPPED {
+                        let mut cm = self.active_ctrl_mask;
+                        for b in 0..(*cw as usize) {
+                            cm |= 1usize << (*cb as usize + b);
+                        }
+                        for b in 0..(*tw as usize) {
+                            self.q_apply_gate_idx(&kind, cm, *tb as usize + b);
+                        }
+                        return Ok(VmVal::Void);
+                    }
+                }
+            }
+            let ctrls = args[1].wires();
             let stmts: Vec<MirStmt> = args[2]
                 .wires()
                 .into_iter()
@@ -1806,6 +2630,35 @@ impl QGoVM {
 
         // 4. CX / CNOT
         if matches!(callee, "CX" | "CNOT") && args.len() == 2 {
+            if self.recording_stack.is_empty() {
+                if let (
+                    VmVal::QReg {
+                        width: cw,
+                        phys_base: cb,
+                        ..
+                    },
+                    VmVal::QReg {
+                        width: tw,
+                        phys_base: tb,
+                        ..
+                    },
+                ) = (&args[0], &args[1])
+                {
+                    if *cb != PHYS_UNMAPPED && *tb != PHYS_UNMAPPED {
+                        let n = (*cw).min(*tw) as usize;
+                        let base_cm = self.active_ctrl_mask;
+                        for b in 0..n {
+                            self.q_apply_2q_ctrl_idx(
+                                &MirGateKind::X,
+                                base_cm,
+                                *cb as usize + b,
+                                *tb as usize + b,
+                            );
+                        }
+                        return Ok(VmVal::Void);
+                    }
+                }
+            }
             let cw = args[0].wires();
             let tw = args[1].wires();
             let stmts: Vec<MirStmt> = cw
@@ -1823,6 +2676,35 @@ impl QGoVM {
 
         // 4b. CZ
         if callee == "CZ" && args.len() == 2 {
+            if self.recording_stack.is_empty() {
+                if let (
+                    VmVal::QReg {
+                        width: cw,
+                        phys_base: cb,
+                        ..
+                    },
+                    VmVal::QReg {
+                        width: tw,
+                        phys_base: tb,
+                        ..
+                    },
+                ) = (&args[0], &args[1])
+                {
+                    if *cb != PHYS_UNMAPPED && *tb != PHYS_UNMAPPED {
+                        let n = (*cw).min(*tw) as usize;
+                        let base_cm = self.active_ctrl_mask;
+                        for b in 0..n {
+                            self.q_apply_2q_ctrl_idx(
+                                &MirGateKind::Z,
+                                base_cm,
+                                *cb as usize + b,
+                                *tb as usize + b,
+                            );
+                        }
+                        return Ok(VmVal::Void);
+                    }
+                }
+            }
             let cw = args[0].wires();
             let tw = args[1].wires();
             let stmts: Vec<MirStmt> = cw
@@ -1840,6 +2722,17 @@ impl QGoVM {
 
         // 5. CCX / Toffoli
         if matches!(callee, "CCX" | "Toffoli") && args.len() == 3 {
+            if self.recording_stack.is_empty() {
+                if let (Some(c0), Some(c1), Some(t)) = (
+                    args[0].phys_qubit_idx(0),
+                    args[1].phys_qubit_idx(0),
+                    args[2].phys_qubit_idx(0),
+                ) {
+                    let cm = self.active_ctrl_mask | (1usize << c0) | (1usize << c1);
+                    self.q_apply_gate_idx(&MirGateKind::X, cm, t);
+                    return Ok(VmVal::Void);
+                }
+            }
             let c0 = args[0].wires();
             let c1 = args[1].wires();
             let t = args[2].wires();
@@ -1855,6 +2748,30 @@ impl QGoVM {
 
         // 6. Swap / SWAP
         if matches!(callee, "Swap" | "SWAP") && args.len() == 2 {
+            if self.recording_stack.is_empty() {
+                if let (
+                    VmVal::QReg {
+                        width: w0,
+                        phys_base: b0,
+                        ..
+                    },
+                    VmVal::QReg {
+                        width: w1,
+                        phys_base: b1,
+                        ..
+                    },
+                ) = (&args[0], &args[1])
+                {
+                    if *b0 != PHYS_UNMAPPED && *b1 != PHYS_UNMAPPED {
+                        let n = (*w0).min(*w1) as usize;
+                        let cm = self.active_ctrl_mask;
+                        for b in 0..n {
+                            self.q_apply_swap_idx(cm, *b0 as usize + b, *b1 as usize + b);
+                        }
+                        return Ok(VmVal::Void);
+                    }
+                }
+            }
             let w0 = args[0].wires();
             let w1 = args[1].wires();
             let stmts: Vec<MirStmt> = w0
@@ -1901,7 +2818,7 @@ impl QGoVM {
             "len" => {
                 let n = match args.first() {
                     Some(VmVal::Str(s)) => s.len() as i64,
-                    Some(VmVal::Slice(v, _)) => v.len() as i64,
+                    Some(VmVal::Slice(s)) => s.elems.len() as i64,
                     Some(VmVal::Map(m)) => m.len() as i64,
                     Some(VmVal::QReg { width, .. }) => *width as i64,
                     _ => 0,
@@ -1915,7 +2832,12 @@ impl QGoVM {
                 return Ok(VmVal::Float(args.first().map(|v| v.as_float()).unwrap_or(0.0)));
             }
             "string" => {
-                return Ok(VmVal::Str(args.first().map(|v| v.as_str()).unwrap_or_default()));
+                if let Some(VmVal::Str(s)) = args.first() {
+                    return Ok(VmVal::Str(Arc::clone(s)));
+                }
+                return Ok(VmVal::str_val(
+                    args.first().map(|v| v.as_str()).unwrap_or_default(),
+                ));
             }
             "bool" => {
                 return Ok(VmVal::Bool(args.first().map(|v| v.as_bool()).unwrap_or(false)));
@@ -1960,104 +2882,171 @@ impl QGoVM {
                 return Ok(VmVal::Float(y.atan2(x)));
             }
             "append" => {
-                if let Some(VmVal::Slice(mut v, _)) = args.first().cloned() {
-                    for elem in args.into_iter().skip(1) {
-                        v.push(elem);
+                let mut iter = args.into_iter();
+                if let Some(VmVal::Slice(mut slice_arc)) = iter.next() {
+                    if Arc::strong_count(&slice_arc) == 1 {
+                        let slice_obj = Arc::make_mut(&mut slice_arc);
+                        let gc_h = slice_obj.gc;
+                        for elem in iter {
+                            let ch = self.elem_gc_handle(&elem);
+                            if let Some(h) = gc_h {
+                                self.gc.push_slice_child(h, ch);
+                            }
+                            slice_obj.elems.push(elem);
+                        }
+                        return Ok(VmVal::Slice(slice_arc));
                     }
+                    let mut v = Vec::with_capacity(slice_arc.elems.len() + iter.len());
+                    v.extend(slice_arc.elems.iter().cloned());
+                    v.extend(iter);
                     return Ok(self.alloc_slice_val(v));
                 }
                 return Ok(self.alloc_slice_val(Vec::new()));
             }
             "int_to_str" => {
                 let n = args.first().map(|v| v.as_int()).unwrap_or(0);
-                return Ok(VmVal::Str(n.to_string()));
+                return Ok(VmVal::str_val(n.to_string()));
             }
             "float_to_str" => {
                 let f = args.first().map(|v| v.as_float()).unwrap_or(0.0);
-                return Ok(VmVal::Str(format!("{:.8}", f)));
+                return Ok(VmVal::str_val(format!("{:.8}", f)));
             }
             "str_to_int" => {
-                let s = args.first().map(|v| v.as_str()).unwrap_or_default();
-                let n = s.trim().parse::<i64>().unwrap_or(0);
+                let n = if let Some(s) = args.first().and_then(|v| v.as_str_ref()) {
+                    s.trim().parse::<i64>().unwrap_or(0)
+                } else {
+                    let s = args.first().map(|v| v.as_str()).unwrap_or_default();
+                    s.trim().parse::<i64>().unwrap_or(0)
+                };
                 return Ok(VmVal::Int(n));
             }
             "char_at" => {
-                let s = args.first().map(|v| v.as_str()).unwrap_or_default();
                 let idx = args.get(1).map(|v| v.as_int().max(0) as usize).unwrap_or(0);
-                let ch = s
-                    .as_bytes()
-                    .get(idx)
-                    .map(|&b| (b as char).to_string())
-                    .unwrap_or_default();
-                return Ok(VmVal::Str(ch));
+                let b = if let Some(s) = args.first().and_then(|v| v.as_str_ref()) {
+                    s.as_bytes().get(idx).copied()
+                } else {
+                    let s = args.first().map(|v| v.as_str()).unwrap_or_default();
+                    s.as_bytes().get(idx).copied()
+                };
+                let ch = b.map(|c| (c as char).to_string()).unwrap_or_default();
+                return Ok(VmVal::str_val(ch));
             }
             "byte_at" => {
-                let s = args.first().map(|v| v.as_str()).unwrap_or_default();
                 let idx = args.get(1).map(|v| v.as_int().max(0) as usize).unwrap_or(0);
-                let b = s.as_bytes().get(idx).copied().unwrap_or(0) as i64;
+                let b = if let Some(s) = args.first().and_then(|v| v.as_str_ref()) {
+                    s.as_bytes().get(idx).copied().unwrap_or(0) as i64
+                } else {
+                    let s = args.first().map(|v| v.as_str()).unwrap_or_default();
+                    s.as_bytes().get(idx).copied().unwrap_or(0) as i64
+                };
                 return Ok(VmVal::Int(b));
             }
             "from_byte" => {
                 let b = args.first().map(|v| v.as_int() as u8).unwrap_or(0);
-                return Ok(VmVal::Str((b as char).to_string()));
+                return Ok(VmVal::str_val((b as char).to_string()));
             }
             "ord" => {
-                let s = args.first().map(|v| v.as_str()).unwrap_or_default();
-                let b = s.as_bytes().first().copied().unwrap_or(0) as i64;
+                let b = if let Some(s) = args.first().and_then(|v| v.as_str_ref()) {
+                    s.as_bytes().first().copied().unwrap_or(0) as i64
+                } else {
+                    let s = args.first().map(|v| v.as_str()).unwrap_or_default();
+                    s.as_bytes().first().copied().unwrap_or(0) as i64
+                };
                 return Ok(VmVal::Int(b));
             }
             "substr" => {
-                let s = args.first().map(|v| v.as_str()).unwrap_or_default();
                 let start = args.get(1).map(|v| v.as_int().max(0) as usize).unwrap_or(0);
+                if let Some(s) = args.first().and_then(|v| v.as_str_ref()) {
+                    let end = args
+                        .get(2)
+                        .map(|v| v.as_int().max(0) as usize)
+                        .unwrap_or(s.len());
+                    let st = start.min(s.len());
+                    let en = end.min(s.len()).max(st);
+                    return Ok(VmVal::str_val(&s[st..en]));
+                }
+                let s = args.first().map(|v| v.as_str()).unwrap_or_default();
                 let end = args
                     .get(2)
                     .map(|v| v.as_int().max(0) as usize)
                     .unwrap_or(s.len());
                 let st = start.min(s.len());
                 let en = end.min(s.len()).max(st);
-                return Ok(VmVal::Str(s[st..en].to_owned()));
+                return Ok(VmVal::str_val(&s[st..en]));
             }
             "contains" => {
+                if let (Some(s), Some(sub)) = (
+                    args.first().and_then(|v| v.as_str_ref()),
+                    args.get(1).and_then(|v| v.as_str_ref()),
+                ) {
+                    return Ok(VmVal::Bool(s.contains(sub)));
+                }
                 let s = args.first().map(|v| v.as_str()).unwrap_or_default();
                 let sub = args.get(1).map(|v| v.as_str()).unwrap_or_default();
                 return Ok(VmVal::Bool(s.contains(&sub)));
             }
             "starts_with" => {
+                if let (Some(s), Some(p)) = (
+                    args.first().and_then(|v| v.as_str_ref()),
+                    args.get(1).and_then(|v| v.as_str_ref()),
+                ) {
+                    return Ok(VmVal::Bool(s.starts_with(p)));
+                }
                 let s = args.first().map(|v| v.as_str()).unwrap_or_default();
                 let p = args.get(1).map(|v| v.as_str()).unwrap_or_default();
                 return Ok(VmVal::Bool(s.starts_with(&p)));
             }
             "ends_with" => {
+                if let (Some(s), Some(p)) = (
+                    args.first().and_then(|v| v.as_str_ref()),
+                    args.get(1).and_then(|v| v.as_str_ref()),
+                ) {
+                    return Ok(VmVal::Bool(s.ends_with(p)));
+                }
                 let s = args.first().map(|v| v.as_str()).unwrap_or_default();
                 let p = args.get(1).map(|v| v.as_str()).unwrap_or_default();
                 return Ok(VmVal::Bool(s.ends_with(&p)));
             }
             "trim" => {
+                if let Some(s) = args.first().and_then(|v| v.as_str_ref()) {
+                    return Ok(VmVal::str_val(s.trim()));
+                }
                 let s = args.first().map(|v| v.as_str()).unwrap_or_default();
-                return Ok(VmVal::Str(s.trim().to_owned()));
+                return Ok(VmVal::str_val(s.trim()));
             }
             "split" => {
-                let s = args.first().map(|v| v.as_str()).unwrap_or_default();
-                let sep = args.get(1).map(|v| v.as_str()).unwrap_or_default();
-                let parts: Vec<VmVal> = s
-                    .split(&sep)
-                    .map(|p| VmVal::Str(p.to_owned()))
-                    .collect();
+                let parts: Vec<VmVal> = if let (Some(s), Some(sep)) = (
+                    args.first().and_then(|v| v.as_str_ref()),
+                    args.get(1).and_then(|v| v.as_str_ref()),
+                ) {
+                    s.split(sep).map(VmVal::str_val).collect()
+                } else {
+                    let s = args.first().map(|v| v.as_str()).unwrap_or_default();
+                    let sep = args.get(1).map(|v| v.as_str()).unwrap_or_default();
+                    s.split(&sep).map(VmVal::str_val).collect()
+                };
                 return Ok(self.alloc_slice_val(parts));
             }
             "join" => {
                 let sep = args.get(1).map(|v| v.as_str()).unwrap_or_default();
-                if let Some(VmVal::Slice(items, _)) = args.first() {
-                    let strs: Vec<String> = items.iter().map(|v| v.as_str()).collect();
-                    return Ok(VmVal::Str(strs.join(&sep)));
+                if let Some(VmVal::Slice(s)) = args.first() {
+                    let strs: Vec<String> = s.elems.iter().map(|v| v.as_str()).collect();
+                    return Ok(VmVal::str_val(strs.join(&sep)));
                 }
-                return Ok(VmVal::Str(String::new()));
+                return Ok(VmVal::str_val(""));
             }
             "replace" => {
+                if let (Some(s), Some(from), Some(to)) = (
+                    args.first().and_then(|v| v.as_str_ref()),
+                    args.get(1).and_then(|v| v.as_str_ref()),
+                    args.get(2).and_then(|v| v.as_str_ref()),
+                ) {
+                    return Ok(VmVal::str_val(s.replace(from, to)));
+                }
                 let s = args.first().map(|v| v.as_str()).unwrap_or_default();
                 let from = args.get(1).map(|v| v.as_str()).unwrap_or_default();
                 let to = args.get(2).map(|v| v.as_str()).unwrap_or_default();
-                return Ok(VmVal::Str(s.replace(&from, &to)));
+                return Ok(VmVal::str_val(s.replace(&from, &to)));
             }
             "print" => {
                 let text: Vec<String> = args.iter().map(|v| v.as_str()).collect();
@@ -2077,13 +3066,13 @@ impl QGoVM {
             }
             "format" => {
                 let text: Vec<String> = args.iter().map(|v| v.as_str()).collect();
-                return Ok(VmVal::Str(text.join("")));
+                return Ok(VmVal::str_val(text.join("")));
             }
             "read_file" => {
                 let path = args.first().map(|v| v.as_str()).unwrap_or_default();
                 let content = fs::read_to_string(&path)
                     .map_err(|e| format!("read_file(`{}`) failed: {}", path, e))?;
-                return Ok(VmVal::Str(content));
+                return Ok(VmVal::str_val(content));
             }
             "write_file" => {
                 let path = args.first().map(|v| v.as_str()).unwrap_or_default();
@@ -2117,7 +3106,7 @@ impl QGoVM {
             }
             "net_local_addr" => {
                 let id = args.first().map(|v| v.as_int()).unwrap_or(-1);
-                return Ok(VmVal::Str(self.net.lock().unwrap().local_addr(id)));
+                return Ok(VmVal::str_val(self.net.lock().unwrap().local_addr(id)));
             }
             "net_accept" => {
                 let id = args.first().map(|v| v.as_int()).unwrap_or(-1);
@@ -2126,11 +3115,11 @@ impl QGoVM {
             "net_read" => {
                 let id = args.first().map(|v| v.as_int()).unwrap_or(-1);
                 let max_b = args.get(1).map(|v| v.as_int().max(1) as usize).unwrap_or(4096);
-                return Ok(VmVal::Str(self.net.lock().unwrap().read(id, max_b)));
+                return Ok(VmVal::str_val(self.net.lock().unwrap().read(id, max_b)));
             }
             "net_read_all" => {
                 let id = args.first().map(|v| v.as_int()).unwrap_or(-1);
-                return Ok(VmVal::Str(self.net.lock().unwrap().read_all(id)));
+                return Ok(VmVal::str_val(self.net.lock().unwrap().read_all(id)));
             }
             "net_write" => {
                 let id = args.first().map(|v| v.as_int()).unwrap_or(-1);
@@ -2142,7 +3131,7 @@ impl QGoVM {
                 return Ok(VmVal::Bool(self.net.lock().unwrap().close(id)));
             }
             "net_last_error" => {
-                return Ok(VmVal::Str(self.net.lock().unwrap().last_error.clone()));
+                return Ok(VmVal::str_val(self.net.lock().unwrap().last_error.clone()));
             }
             "http_request_raw" => {
                 let method = args.first().map(|v| v.as_str()).unwrap_or_else(|| "GET".into());
@@ -2155,7 +3144,7 @@ impl QGoVM {
                     .lock()
                     .unwrap()
                     .http_request_raw(&method, &url, &headers, &body, insecure);
-                let items = res.into_iter().map(VmVal::Str).collect();
+                let items = res.into_iter().map(VmVal::str_val).collect();
                 return Ok(self.alloc_slice_val(items));
             }
             "close" => {
@@ -2174,18 +3163,18 @@ impl QGoVM {
             }
             "recover" => {
                 let msg = self.active_panic.take().unwrap_or_default();
-                return Ok(VmVal::Str(msg));
+                return Ok(VmVal::str_val(msg));
             }
             "os_getenv" => {
                 let k = args.first().map(|v| v.as_str()).unwrap_or_default();
-                return Ok(VmVal::Str(crate::sys_rt::os_getenv(&k)));
+                return Ok(VmVal::str_val(crate::sys_rt::os_getenv(&k)));
             }
             "os_setenv" => {
                 let k = args.first().map(|v| v.as_str()).unwrap_or_default();
                 let v = args.get(1).map(|v| v.as_str()).unwrap_or_default();
                 return Ok(VmVal::Bool(crate::sys_rt::os_setenv(&k, &v)));
             }
-            "os_cwd" => return Ok(VmVal::Str(crate::sys_rt::os_cwd())),
+            "os_cwd" => return Ok(VmVal::str_val(crate::sys_rt::os_cwd())),
             "os_mkdir_all" => {
                 let p = args.first().map(|v| v.as_str()).unwrap_or_default();
                 return Ok(VmVal::Bool(crate::sys_rt::os_mkdir_all(&p)));
@@ -2202,19 +3191,19 @@ impl QGoVM {
                 let p = args.first().map(|v| v.as_str()).unwrap_or_default();
                 let items = crate::sys_rt::os_read_dir(&p)
                     .into_iter()
-                    .map(VmVal::Str)
+                    .map(VmVal::str_val)
                     .collect();
                 return Ok(self.alloc_slice_val(items));
             }
             "os_exec" => {
                 let cmd = args.first().map(|v| v.as_str()).unwrap_or_default();
                 let argv: Vec<String> = match args.get(1) {
-                    Some(VmVal::Slice(vs, _)) => vs.iter().map(|v| v.as_str()).collect(),
+                    Some(VmVal::Slice(vs)) => vs.elems.iter().map(|v| v.as_str()).collect(),
                     _ => Vec::new(),
                 };
                 let items = crate::sys_rt::os_exec(&cmd, &argv)
                     .into_iter()
-                    .map(VmVal::Str)
+                    .map(VmVal::str_val)
                     .collect();
                 return Ok(self.alloc_slice_val(items));
             }
@@ -2227,34 +3216,46 @@ impl QGoVM {
             }
             "crypto_sha256" => {
                 let s = args.first().map(|v| v.as_str()).unwrap_or_default();
-                return Ok(VmVal::Str(crate::sys_rt::sha256_hex(&s)));
+                return Ok(VmVal::str_val(crate::sys_rt::sha256_hex(&s)));
             }
             "crypto_hmac_sha256" => {
                 let k = args.first().map(|v| v.as_str()).unwrap_or_default();
                 let d = args.get(1).map(|v| v.as_str()).unwrap_or_default();
-                return Ok(VmVal::Str(crate::sys_rt::hmac_sha256_hex(&k, &d)));
+                return Ok(VmVal::str_val(crate::sys_rt::hmac_sha256_hex(&k, &d)));
             }
             "crypto_base64_encode" => {
                 let s = args.first().map(|v| v.as_str()).unwrap_or_default();
-                return Ok(VmVal::Str(crate::sys_rt::base64_encode(&s)));
+                return Ok(VmVal::str_val(crate::sys_rt::base64_encode(&s)));
             }
             "crypto_base64_decode" => {
                 let s = args.first().map(|v| v.as_str()).unwrap_or_default();
-                return Ok(VmVal::Str(crate::sys_rt::base64_decode(&s)));
+                return Ok(VmVal::str_val(crate::sys_rt::base64_decode(&s)));
             }
             "crypto_random_hex" => {
                 let n = args.first().map(|v| v.as_int().max(0) as usize).unwrap_or(16);
-                return Ok(VmVal::Str(crate::sys_rt::random_hex(n)));
+                return Ok(VmVal::str_val(crate::sys_rt::random_hex(n)));
             }
             "str_to_lower" => {
+                if let Some(s) = args.first().and_then(|v| v.as_str_ref()) {
+                    return Ok(VmVal::str_val(s.to_lowercase()));
+                }
                 let s = args.first().map(|v| v.as_str()).unwrap_or_default();
-                return Ok(VmVal::Str(s.to_lowercase()));
+                return Ok(VmVal::str_val(s.to_lowercase()));
             }
             "str_to_upper" => {
+                if let Some(s) = args.first().and_then(|v| v.as_str_ref()) {
+                    return Ok(VmVal::str_val(s.to_uppercase()));
+                }
                 let s = args.first().map(|v| v.as_str()).unwrap_or_default();
-                return Ok(VmVal::Str(s.to_uppercase()));
+                return Ok(VmVal::str_val(s.to_uppercase()));
             }
             "str_index_of" => {
+                if let (Some(s), Some(sub)) = (
+                    args.first().and_then(|v| v.as_str_ref()),
+                    args.get(1).and_then(|v| v.as_str_ref()),
+                ) {
+                    return Ok(VmVal::Int(crate::sys_rt::str_index_of(s, sub)));
+                }
                 let s = args.first().map(|v| v.as_str()).unwrap_or_default();
                 let sub = args.get(1).map(|v| v.as_str()).unwrap_or_default();
                 return Ok(VmVal::Int(crate::sys_rt::str_index_of(&s, &sub)));
@@ -2263,7 +3264,7 @@ impl QGoVM {
                 let items = self
                     .cli_args
                     .iter()
-                    .map(|s| VmVal::Str(s.clone()))
+                    .map(|s| VmVal::str_val(s.clone()))
                     .collect();
                 return Ok(self.alloc_slice_val(items));
             }
@@ -2292,13 +3293,22 @@ impl QGoVM {
             }
             "prob_zero" => {
                 if let Some(q) = args.first() {
+                    if let Some(idx) = q.phys_qubit_idx(0) {
+                        return Ok(VmVal::Float(self.q_prob_zero_idx(idx)));
+                    }
                     if let Some(w) = q.wires().first() {
+                        if let Some(ref stab) = self.stab_sim {
+                            return Ok(VmVal::Float(stab.prob_zero(w)));
+                        }
+                        self.sim.flush_all_1q();
                         return Ok(VmVal::Float(self.sim.prob_zero(w)));
                     }
                 }
                 return Ok(VmVal::Float(1.0));
             }
             "prob_basis" => {
+                self.promote_to_statevector();
+                self.sim.flush_all_1q();
                 if let (Some(q), Some(expected)) = (args.first(), args.get(1)) {
                     let wires = q.wires();
                     let val = expected.as_int().max(0) as usize;
@@ -2307,6 +3317,8 @@ impl QGoVM {
                 return Ok(VmVal::Float(0.0));
             }
             "peek_uint" => {
+                self.promote_to_statevector();
+                self.sim.flush_all_1q();
                 if let Some(q) = args.first() {
                     let wires = q.wires();
                     return Ok(VmVal::Int(self.sim.peek_wires_uint(&wires) as i64));

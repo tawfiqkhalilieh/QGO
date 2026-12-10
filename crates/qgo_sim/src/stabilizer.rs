@@ -391,6 +391,63 @@ impl StabilizerSim {
         }
     }
 
+    /// Direct physical-index Clifford gate dispatch.
+    /// Returns `true` if `kind` + `ctrl_mask` is a Clifford gate and was applied;
+    /// returns `false` for non-Clifford / multi-controlled gates (signaling promotion to `StatevectorSim`).
+    pub fn try_apply_clifford_idx(
+        &mut self,
+        kind: &MirGateKind,
+        ctrl_mask: usize,
+        t_idx: usize,
+    ) -> bool {
+        match ctrl_mask.count_ones() {
+            0 => match kind {
+                MirGateKind::H => {
+                    self.h(t_idx);
+                    true
+                }
+                MirGateKind::S => {
+                    self.s(t_idx);
+                    true
+                }
+                MirGateKind::Sdg => {
+                    self.sdg(t_idx);
+                    true
+                }
+                MirGateKind::X => {
+                    self.x_gate(t_idx);
+                    true
+                }
+                MirGateKind::Y => {
+                    self.y_gate(t_idx);
+                    true
+                }
+                MirGateKind::Z => {
+                    self.z_gate(t_idx);
+                    true
+                }
+                _ => false,
+            },
+            1 => {
+                let c = ctrl_mask.trailing_zeros() as usize;
+                match kind {
+                    MirGateKind::X => {
+                        self.cx(c, t_idx);
+                        true
+                    }
+                    MirGateKind::Z => {
+                        self.h(t_idx);
+                        self.cx(c, t_idx);
+                        self.h(t_idx);
+                        true
+                    }
+                    _ => false,
+                }
+            }
+            _ => false,
+        }
+    }
+
     /// Word-parallel symplectic row multiplication (`h <- i * h`) using `u64::count_ones`!
     fn row_mult_packed(
         xh: &mut [u64],

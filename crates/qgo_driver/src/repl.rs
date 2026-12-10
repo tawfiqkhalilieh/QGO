@@ -86,7 +86,7 @@ impl ReplSession {
             for item in ast.items {
                 if let TopLevelDecl::Func(f) = item {
                     let name = f.name.clone();
-                    self.vm.funcs.insert(name.clone(), f);
+                    self.vm.funcs.insert(name.clone(), std::sync::Arc::new(f));
                     return format!("defined func `{}`", name);
                 }
             }
@@ -120,6 +120,7 @@ impl ReplSession {
                 return format!("runtime error: {}", e);
             }
         }
+        self.vm.sim.flush_all_1q();
 
         let mut out = String::new();
         if !self.vm.stdout.is_empty() {
@@ -151,7 +152,7 @@ impl ReplSession {
         let mut count = 0usize;
         for item in ast.items {
             if let TopLevelDecl::Func(f) = item {
-                self.vm.funcs.insert(f.name.clone(), f);
+                self.vm.funcs.insert(f.name.clone(), std::sync::Arc::new(f));
                 count += 1;
             }
         }

@@ -20,6 +20,7 @@ fn print_usage() {
     println!("  qgo check    <file.qg>");
     println!("  qgo build    <file.qg> [--target=qasm|qasm2|qir|qir-base|hugr|rs|native] [--device=linear|grid|all-to-all] [-o <out>] [--synth-mode=width|depth]");
     println!("  qgo run      <file.qg> [--shots=<N>] [--seed=<u64>] [--entry=<func>] [--provider=local|ionq|ibm|azure] [--backend-url=<url>] [--device=linear|grid|all-to-all] [--noise=<p1>,<p2>]");
+    println!("  qgo bench    <file.qg> [--iters=<N>] [--vm=bytecode|ast] [--backend=auto|statevector]");
     println!("  qgo test     [file.qg | ./. | ./...] [--synth-mode=width|depth]");
     println!("  qgo estimate <file.qg> [--surface-code] [--synth-mode=width|depth]");
     println!("  qgo debug    <file.qg> [func_name] [--synth-mode=width|depth]");
@@ -533,6 +534,68 @@ fn main() {
                 process::exit(1);
             }
         },
+        "bench" => {
+            let mut iters: usize = 5;
+            let mut use_bytecode = true;
+            let mut auto_stab = false;
+            for flag in &args[flag_start..] {
+                if let Some(v) = flag.strip_prefix("--iters=") {
+                    if let Ok(n) = v.parse::<usize>() {
+                        iters = n.max(1);
+                    }
+                } else if let Some(v) = flag.strip_prefix("--vm=") {
+                    use_bytecode = !v.eq_ignore_ascii_case("ast");
+                } else if let Some(v) = flag.strip_prefix("--backend=") {
+                    auto_stab = v.eq_ignore_ascii_case("auto")
+                        || v.eq_ignore_ascii_case("stabilizer");
+                }
+            }
+            let (ast, diags) = qgo_syntax::parse_source(qgo_span::FileId(0), &src);
+            if !diags.is_empty() {
+                for d in diags {
+                    eprintln!("error[{}]: {}", d.code, d.message);
+                }
+                process::exit(1);
+            }
+            // Warm-up run
+            {
+                let mut warm_vm = qgo_sim::QGoVM::new(&ast, synth_mode)
+                    .with_bytecode(use_bytecode)
+                    .with_auto_stabilizer(auto_stab);
+                if let Err(e) = warm_vm.run_main() {
+                    eprintln!("bench error: {}", e);
+                    process::exit(1);
+                }
+            }
+            let mut times_ms = Vec::with_capacity(iters);
+            for _ in 0..iters {
+                let mut vm = qgo_sim::QGoVM::new(&ast, synth_mode)
+                    .with_bytecode(use_bytecode)
+                    .with_auto_stabilizer(auto_stab);
+                let t0 = std::time::Instant::now();
+                if let Err(e) = vm.run_main() {
+                    eprintln!("bench error: {}", e);
+                    process::exit(1);
+                }
+                times_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+            }
+            times_ms.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            let min_ms = times_ms[0];
+            let max_ms = times_ms[times_ms.len() - 1];
+            let median_ms = times_ms[times_ms.len() / 2];
+            let mean_ms = times_ms.iter().sum::<f64>() / (times_ms.len() as f64);
+            println!(
+                "[BENCH] {} (iters={}, vm={}, backend={})",
+                filepath,
+                iters,
+                if use_bytecode { "bytecode" } else { "ast" },
+                if auto_stab { "auto" } else { "statevector" }
+            );
+            println!(
+                "  min={:.3} ms  median={:.3} ms  mean={:.3} ms  max={:.3} ms",
+                min_ms, median_ms, mean_ms, max_ms
+            );
+        }
         "lsp" => {
             println!("{}", publish_diagnostics_json(filepath, &src));
         }

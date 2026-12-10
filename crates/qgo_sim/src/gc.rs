@@ -5,6 +5,7 @@
 //! deterministic compile-time `defer adj` uncomputation and the Physical Qubit Pool (`StatevectorSim::free_qubit_pool`).
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 /// Handle into the managed classical heap arena.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -32,6 +33,10 @@ pub enum HeapObjKind {
     Struct {
         type_name: String,
         fields: HashMap<String, Option<GcHandle>>,
+    },
+    StructIndexed {
+        type_name: Arc<str>,
+        fields: Vec<Option<GcHandle>>,
     },
 }
 
@@ -141,6 +146,75 @@ impl ClassicalHeapGC {
         )
     }
 
+    /// Allocates a managed heap struct instance with positional child handles (zero HashMap overhead).
+    pub fn alloc_struct_indexed(
+        &mut self,
+        type_name: Arc<str>,
+        fields: Vec<Option<GcHandle>>,
+        base_bytes: usize,
+    ) -> GcHandle {
+        let bytes = 32 + fields.len() * 16 + base_bytes;
+        self.insert_slot(
+            bytes,
+            HeapObjKind::StructIndexed { type_name, fields },
+        )
+    }
+
+    /// Updates a positional field edge inside an indexed heap struct object (Dijkstra write barrier).
+    pub fn set_struct_field_idx(
+        &mut self,
+        handle: GcHandle,
+        index: usize,
+        child: Option<GcHandle>,
+    ) {
+        let parent_is_black = matches!(
+            self.arena.get(handle.0),
+            Some(Some(HeapSlot { color: GcColor::Black, .. }))
+        );
+        if let Some(Some(slot)) = self.arena.get_mut(handle.0) {
+            if let HeapObjKind::StructIndexed { fields, .. } = &mut slot.kind {
+                if index >= fields.len() {
+                    fields.resize(index + 1, None);
+                }
+                fields[index] = child;
+            }
+        }
+        if parent_is_black {
+            if let Some(GcHandle(cid)) = child {
+                if let Some(Some(cslot)) = self.arena.get_mut(cid) {
+                    if cslot.color == GcColor::White {
+                        cslot.color = GcColor::Gray;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Appends a child handle to an existing heap slice object in $O(1)$ amortized time.
+    pub fn push_slice_child(&mut self, handle: GcHandle, child: Option<GcHandle>) {
+        let parent_is_black = matches!(
+            self.arena.get(handle.0),
+            Some(Some(HeapSlot { color: GcColor::Black, .. }))
+        );
+        if let Some(Some(slot)) = self.arena.get_mut(handle.0) {
+            if let HeapObjKind::Slice { children, len } = &mut slot.kind {
+                children.push(child);
+                *len = children.len();
+                slot.size_bytes += 8;
+                self.live_bytes += 8;
+            }
+        }
+        if parent_is_black {
+            if let Some(GcHandle(cid)) = child {
+                if let Some(Some(cslot)) = self.arena.get_mut(cid) {
+                    if cslot.color == GcColor::White {
+                        cslot.color = GcColor::Gray;
+                    }
+                }
+            }
+        }
+    }
+
     /// Updates a field edge inside an existing heap struct object (Dijkstra tri-color write barrier).
     pub fn set_struct_field(
         &mut self,
@@ -234,6 +308,11 @@ impl ClassicalHeapGC {
                     }
                     HeapObjKind::Struct { fields, .. } => {
                         for c in fields.values().flatten() {
+                            child_handles.push(*c);
+                        }
+                    }
+                    HeapObjKind::StructIndexed { fields, .. } => {
+                        for c in fields.iter().flatten() {
                             child_handles.push(*c);
                         }
                     }
