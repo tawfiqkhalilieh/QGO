@@ -219,6 +219,45 @@ impl Label {
     }
 }
 
+/// Actionable code-fix suggestion attached to a [`Diagnostic`] (used by CLI & LSP quick-fixes).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Suggestion {
+    pub span: Span,
+    pub replacement: String,
+    pub message: String,
+}
+
+impl Suggestion {
+    pub fn new(
+        span: Span,
+        replacement: impl Into<String>,
+        message: impl Into<String>,
+    ) -> Self {
+        Self {
+            span,
+            replacement: replacement.into(),
+            message: message.into(),
+        }
+    }
+}
+
+/// Properly escapes an arbitrary UTF-8 string for JSON serialization.
+pub fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 8);
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 /// Structured compiler diagnostic with error code and Ariadne-style rendering.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Diagnostic {
@@ -227,6 +266,7 @@ pub struct Diagnostic {
     pub message: String,
     pub labels: Vec<Label>,
     pub notes: Vec<String>,
+    pub suggestions: Vec<Suggestion>,
 }
 
 impl Diagnostic {
@@ -238,6 +278,7 @@ impl Diagnostic {
             message: msg.clone(),
             labels: vec![Label::primary(span, msg)],
             notes: Vec::new(),
+            suggestions: Vec::new(),
         }
     }
 
@@ -249,6 +290,7 @@ impl Diagnostic {
             message: msg.clone(),
             labels: vec![Label::primary(span, msg)],
             notes: Vec::new(),
+            suggestions: Vec::new(),
         }
     }
 
@@ -262,6 +304,15 @@ impl Diagnostic {
         self
     }
 
+    pub fn with_suggestion(mut self, suggestion: Suggestion) -> Self {
+        self.suggestions.push(suggestion);
+        self
+    }
+
+    pub fn is_error(&self) -> bool {
+        self.severity == Severity::Error
+    }
+
     pub fn primary_span(&self) -> Option<Span> {
         self.labels
             .iter()
@@ -272,28 +323,113 @@ impl Diagnostic {
 
     /// Renders a rich human-readable diagnostic report with source gutters and carets.
     pub fn render(&self, sm: &SourceMap) -> String {
+        self.render_with_color(sm, false)
+    }
+
+    /// Renders a human-readable diagnostic report with optional ANSI terminal colors and multi-line support.
+    pub fn render_with_color(&self, sm: &SourceMap, use_color: bool) -> String {
+        let (sev_start, sev_end, accent_start, accent_end) = if use_color {
+            let color = match self.severity {
+                Severity::Error => "\x1b[1;31m",
+                Severity::Warning => "\x1b[1;33m",
+                Severity::Note => "\x1b[1;36m",
+            };
+            (color, "\x1b[0m", "\x1b[1;34m", "\x1b[0m")
+        } else {
+            ("", "", "", "")
+        };
+
         let mut out = String::new();
-        out.push_str(&format!("{}[{}]: {}\n", self.severity, self.code, self.message));
+        out.push_str(&format!(
+            "{}{}[{}]{}: {}\n",
+            sev_start, self.severity, self.code, sev_end, self.message
+        ));
 
         for label in &self.labels {
             if let Some(file) = sm.get_file(label.span.file) {
-                let (line, col) = file.line_col(label.span.start);
-                let line_str = file.line_text(line);
-                let caret_len = label.span.len().max(1).min(line_str.len().saturating_sub(col - 1).max(1));
+                let (start_line, start_col) = file.line_col(label.span.start);
+                let (end_line, end_col) = file.line_col(label.span.end.max(label.span.start));
                 let marker = if label.is_primary { '^' } else { '-' };
-                let carets: String = std::iter::repeat(marker).take(caret_len).collect();
-                let pad: String = std::iter::repeat(' ').take(col.saturating_sub(1)).collect();
-                out.push_str(&format!("  --> {}:{}:{}\n", file.name, line, col));
-                out.push_str("   |\n");
-                out.push_str(&format!("{:>3} | {}\n", line, line_str));
-                out.push_str(&format!("   | {}{} {}\n", pad, carets, label.message));
+                let lbl_start = if label.is_primary { sev_start } else { accent_start };
+                let lbl_end = if label.is_primary { sev_end } else { accent_end };
+
+                out.push_str(&format!(
+                    "  {}-->{} {}:{}:{}\n",
+                    accent_start, accent_end, file.name, start_line, start_col
+                ));
+                out.push_str(&format!("   {}|{}\n", accent_start, accent_end));
+
+                if start_line == end_line {
+                    let line_str = file.line_text(start_line);
+                    let line_chars = line_str.chars().count();
+                    let span_chars = end_col.saturating_sub(start_col).max(1);
+                    let caret_len = span_chars.min(line_chars.saturating_sub(start_col.saturating_sub(1)).max(1));
+                    let carets: String = std::iter::repeat_n(marker, caret_len).collect();
+                    let pad: String = std::iter::repeat_n(' ', start_col.saturating_sub(1)).collect();
+                    out.push_str(&format!(
+                        "{}{:>3} |{} {}\n",
+                        accent_start, start_line, accent_end, line_str
+                    ));
+                    out.push_str(&format!(
+                        "   {}|{} {}{}{}{} {}\n",
+                        accent_start, accent_end, pad, lbl_start, carets, lbl_end, label.message
+                    ));
+                } else {
+                    let shown_end = end_line.min(start_line + 3);
+                    for ln in start_line..=shown_end {
+                        let line_str = file.line_text(ln);
+                        out.push_str(&format!(
+                            "{}{:>3} |{} {}\n",
+                            accent_start, ln, accent_end, line_str
+                        ));
+                    }
+                    if end_line > shown_end {
+                        out.push_str(&format!("{}... |{}\n", accent_start, accent_end));
+                    }
+                    let pad: String = std::iter::repeat_n(' ', start_col.saturating_sub(1)).collect();
+                    out.push_str(&format!(
+                        "   {}|{} {}{}{} {}{}\n",
+                        accent_start, accent_end, pad, lbl_start, marker, label.message, lbl_end
+                    ));
+                }
             }
         }
 
         for note in &self.notes {
             out.push_str(&format!("   = note: {}\n", note));
         }
+        for sug in &self.suggestions {
+            out.push_str(&format!(
+                "   = help: {} (`{}`)\n",
+                sug.message,
+                sug.replacement.replace('\n', "\\n")
+            ));
+        }
         out
+    }
+
+    /// Serializes the diagnostic as a machine-readable JSON object.
+    pub fn to_json(&self, sm: &SourceMap) -> String {
+        let (file_name, line, col, end_line, end_col) = self
+            .primary_span()
+            .and_then(|s| {
+                let f = sm.get_file(s.file)?;
+                let (sl, sc) = f.line_col(s.start);
+                let (el, ec) = f.line_col(s.end.max(s.start));
+                Some((f.name.clone(), sl, sc, el, ec))
+            })
+            .unwrap_or_else(|| (String::new(), 1, 1, 1, 1));
+        format!(
+            "{{\"severity\":\"{}\",\"code\":\"{}\",\"message\":\"{}\",\"file\":\"{}\",\"line\":{},\"column\":{},\"end_line\":{},\"end_column\":{}}}",
+            self.severity,
+            json_escape(&self.code),
+            json_escape(&self.message),
+            json_escape(&file_name),
+            line,
+            col,
+            end_line,
+            end_col
+        )
     }
 }
 

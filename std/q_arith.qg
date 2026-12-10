@@ -1,0 +1,21 @@
+package qarith
+
+// Generic N-qubit in-place quantum incrementer: |a> -> |(a + 1) mod 2^N>.
+func Inc[const N int](a qint[N]) qfree {
+    for i := N - 1; i > 0; i-- {
+        ctrl(a[0:i]) X(a[i])
+    }
+    X(a[0])
+}
+
+// Generic N-qubit in-place quantum decrementer via exact structural adjoint.
+func Dec[const N int](a qint[N]) qfree {
+    adj Inc[N](a)
+}
+
+// Generic N-qubit bitwise XOR: |a, b> -> |a, b ^ a>.
+func BitwiseXor[const N int](a qint[N], b qint[N]) qfree {
+    for i := 0; i < N; i++ {
+        CX(a[i], b[i])
+    }
+}

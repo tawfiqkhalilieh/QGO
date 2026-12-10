@@ -1,0 +1,10 @@
+[package]
+name = "qgo_pkg"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[dependencies]
+qgo_span = { path = "../qgo_span" }
+qgo_syntax = { path = "../qgo_syntax" }

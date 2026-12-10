@@ -1,0 +1,38 @@
+package slices
+
+func SumInts(xs []int) int {
+    total := 0
+    for i := 0; i < len(xs); i++ {
+        total += xs[i]
+    }
+    return total
+}
+
+func ContainsInt(xs []int, target int) bool {
+    for i := 0; i < len(xs); i++ {
+        if xs[i] == target {
+            return true
+        }
+    }
+    return false
+}
+
+func ReverseInts(xs []int) []int {
+    out := []int{}
+    for i := len(xs) - 1; i >= 0; i-- {
+        out = append(out, xs[i])
+    }
+    return out
+}
+
+func DotProduct(a []float64, b []float64) float64 {
+    n := len(a)
+    if len(b) < n {
+        n = len(b)
+    }
+    acc := 0.0
+    for i := 0; i < n; i++ {
+        acc += a[i] * b[i]
+    }
+    return acc
+}

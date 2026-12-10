@@ -1,6 +1,19 @@
-//! `qgo_lexer`: Tokenizer and Pass 1 Go Automatic Semicolon Insertion (ASI) filter.
+//! `qgo_lexer`: Tokenizer, comment trivia capture, and Pass 1 Go Automatic Semicolon Insertion (ASI) filter.
 
 use qgo_span::{Diagnostic, FileId, Span};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TriviaKind {
+    LineComment,
+    BlockComment,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Trivia {
+    pub kind: TriviaKind,
+    pub text: String,
+    pub span: Span,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TokenKind {
@@ -10,12 +23,18 @@ pub enum TokenKind {
     Func,
     Type,
     Struct,
+    Interface,
+    Map,
     Const,
     Var,
     Return,
     If,
     Else,
     For,
+    Range,
+    Switch,
+    Case,
+    Default,
     Break,
     Continue,
     Defer,
@@ -27,13 +46,20 @@ pub enum TokenKind {
     Measure,
     True,
     False,
+    Nil,
 
     // Built-in type keywords
     Bool,
     Int,
+    Int32,
     Int64,
     Uint,
+    Uint64,
+    Byte,
+    Rune,
+    Float32,
     Float64,
+    Complex128,
     StringTy,
     Qubit,
     QReg,
@@ -49,8 +75,17 @@ pub enum TokenKind {
     // Operators & punctuation
     ColonEq,    // :=
     Arrow,      // ->
+    Ellipsis,   // ...
     PlusEq,     // +=
     MinusEq,    // -=
+    StarEq,     // *=
+    SlashEq,    // /=
+    PercentEq,  // %=
+    CaretEq,    // ^=
+    AmpEq,      // &=
+    PipeEq,     // |=
+    ShlEq,      // <<=
+    ShrEq,      // >>=
     PlusPlus,   // ++
     MinusMinus, // --
     Shl,        // <<
@@ -72,6 +107,7 @@ pub enum TokenKind {
     Amp,        // &
     Pipe,       // |
     Bang,       // !
+    Tilde,      // ~
     Eq,         // =
     LParen,     // (
     RParen,     // )
@@ -89,10 +125,6 @@ pub enum TokenKind {
 impl TokenKind {
     /// Go ASI rule: returns `true` if this token at the end of a line triggers
     /// automatic insertion of a virtual `;` token.
-    ///
-    /// Per Go specification & QGo Pass 1:
-    /// Insert virtual `;` after identifier, literal, `break`, `continue`, `return`,
-    /// `qubit`, `++`, `--`, or closing delimiter `)`, `]`, `}`.
     pub fn triggers_asi(&self) -> bool {
         matches!(
             self,
@@ -102,9 +134,24 @@ impl TokenKind {
                 | TokenKind::StringLit(_)
                 | TokenKind::True
                 | TokenKind::False
+                | TokenKind::Nil
                 | TokenKind::Break
                 | TokenKind::Continue
                 | TokenKind::Return
+                | TokenKind::Unitary
+                | TokenKind::QFree
+                | TokenKind::Bool
+                | TokenKind::Int
+                | TokenKind::Int32
+                | TokenKind::Int64
+                | TokenKind::Uint
+                | TokenKind::Uint64
+                | TokenKind::Byte
+                | TokenKind::Rune
+                | TokenKind::Float32
+                | TokenKind::Float64
+                | TokenKind::Complex128
+                | TokenKind::StringTy
                 | TokenKind::Qubit
                 | TokenKind::PlusPlus
                 | TokenKind::MinusMinus
@@ -142,7 +189,28 @@ impl Token {
 
 /// Tokenizes a QGo source file and applies Pass 1 (Go Automatic Semicolon Insertion).
 pub fn lex(file: FileId, src: &str) -> (Vec<Token>, Vec<Diagnostic>) {
+    let (tokens, _trivia, diags) = lex_with_trivia(file, src);
+    (tokens, diags)
+}
+
+fn parse_hex_escape(src: &str, i: &mut usize, digits: usize) -> Option<char> {
+    if *i + digits > src.len() {
+        return None;
+    }
+    let slice = &src[*i..*i + digits];
+    if !slice.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let code = u32::from_str_radix(slice, 16).ok()?;
+    *i += digits;
+    char::from_u32(code)
+}
+
+/// Tokenizes a QGo source file, capturing all comment trivia for lossless formatting,
+/// and applies Pass 1 (Go Automatic Semicolon Insertion).
+pub fn lex_with_trivia(file: FileId, src: &str) -> (Vec<Token>, Vec<Trivia>, Vec<Diagnostic>) {
     let mut tokens: Vec<Token> = Vec::new();
+    let mut trivia: Vec<Trivia> = Vec::new();
     let mut diags: Vec<Diagnostic> = Vec::new();
     let bytes = src.as_bytes();
     let len = bytes.len();
@@ -167,14 +235,18 @@ pub fn lex(file: FileId, src: &str) -> (Vec<Token>, Vec<Diagnostic>) {
                 i += 1;
             }
             b'/' if i + 1 < len && bytes[i + 1] == b'/' => {
-                // Line comment: consumes until '\n' (leaving '\n' to trigger ASI if needed)
+                let start = i;
                 i += 2;
                 while i < len && bytes[i] != b'\n' {
                     i += 1;
                 }
+                trivia.push(Trivia {
+                    kind: TriviaKind::LineComment,
+                    text: src[start..i].to_owned(),
+                    span: Span::new(file, start as u32, i as u32),
+                });
             }
             b'/' if i + 1 < len && bytes[i + 1] == b'*' => {
-                // Block comment: if it spans across a newline, it acts like a newline for ASI
                 let start = i;
                 i += 2;
                 let mut saw_newline = false;
@@ -198,6 +270,11 @@ pub fn lex(file: FileId, src: &str) -> (Vec<Token>, Vec<Diagnostic>) {
                         Span::new(file, start as u32, i as u32),
                     ));
                 }
+                trivia.push(Trivia {
+                    kind: TriviaKind::BlockComment,
+                    text: src[start..i].to_owned(),
+                    span: Span::new(file, start as u32, i as u32),
+                });
                 if saw_newline {
                     maybe_insert_asi(&mut tokens, i as u32);
                 }
@@ -214,17 +291,56 @@ pub fn lex(file: FileId, src: &str) -> (Vec<Token>, Vec<Diagnostic>) {
                         closed = true;
                         break;
                     } else if ch == b'\\' && i + 1 < len {
+                        let esc_start = i;
                         i += 1;
-                        let esc = match bytes[i] {
-                            b'n' => '\n',
-                            b't' => '\t',
-                            b'r' => '\r',
-                            b'"' => '"',
-                            b'\\' => '\\',
-                            other => other as char,
-                        };
-                        s.push(esc);
+                        let esc_b = bytes[i];
                         i += 1;
+                        match esc_b {
+                            b'n' => s.push('\n'),
+                            b't' => s.push('\t'),
+                            b'r' => s.push('\r'),
+                            b'0' => s.push('\0'),
+                            b'a' => s.push('\x07'),
+                            b'b' => s.push('\x08'),
+                            b'f' => s.push('\x0C'),
+                            b'v' => s.push('\x0B'),
+                            b'"' => s.push('"'),
+                            b'\\' => s.push('\\'),
+                            b'x' => {
+                                if let Some(c) = parse_hex_escape(src, &mut i, 2) {
+                                    s.push(c);
+                                } else {
+                                    diags.push(Diagnostic::error(
+                                        "E0106",
+                                        "invalid hex escape sequence in string literal",
+                                        Span::new(file, esc_start as u32, i as u32),
+                                    ));
+                                }
+                            }
+                            b'u' => {
+                                if let Some(c) = parse_hex_escape(src, &mut i, 4) {
+                                    s.push(c);
+                                } else {
+                                    diags.push(Diagnostic::error(
+                                        "E0106",
+                                        "invalid unicode escape sequence `\\uXXXX`",
+                                        Span::new(file, esc_start as u32, i as u32),
+                                    ));
+                                }
+                            }
+                            b'U' => {
+                                if let Some(c) = parse_hex_escape(src, &mut i, 8) {
+                                    s.push(c);
+                                } else {
+                                    diags.push(Diagnostic::error(
+                                        "E0106",
+                                        "invalid unicode escape sequence `\\UXXXXXXXX`",
+                                        Span::new(file, esc_start as u32, i as u32),
+                                    ));
+                                }
+                            }
+                            other => s.push(other as char),
+                        }
                     } else if ch == b'\n' {
                         break;
                     } else {
@@ -250,7 +366,6 @@ pub fn lex(file: FileId, src: &str) -> (Vec<Token>, Vec<Diagnostic>) {
                 ));
             }
             b'`' => {
-                // Raw backtick string literal (no escape processing, may span lines)
                 let start = i;
                 i += 1;
                 let mut s = String::new();
@@ -284,22 +399,23 @@ pub fn lex(file: FileId, src: &str) -> (Vec<Token>, Vec<Diagnostic>) {
                 ));
             }
             b'\'' => {
-                // Byte / rune character literal `'a'`, `'\n'` -> IntLit
                 let start = i;
                 i += 1;
                 let val = if i < len && bytes[i] == b'\\' && i + 1 < len {
                     i += 1;
-                    let esc = match bytes[i] {
+                    let esc_b = bytes[i];
+                    i += 1;
+                    match esc_b {
                         b'n' => b'\n' as i64,
                         b't' => b'\t' as i64,
                         b'r' => b'\r' as i64,
                         b'0' => 0i64,
                         b'\'' => b'\'' as i64,
                         b'\\' => b'\\' as i64,
+                        b'x' => parse_hex_escape(src, &mut i, 2).map(|c| c as i64).unwrap_or(0),
+                        b'u' => parse_hex_escape(src, &mut i, 4).map(|c| c as i64).unwrap_or(0),
                         other => other as i64,
-                    };
-                    i += 1;
-                    esc
+                    }
                 } else if i < len {
                     let ch = src[i..].chars().next().unwrap_or('\0');
                     i += ch.len_utf8();
@@ -329,22 +445,57 @@ pub fn lex(file: FileId, src: &str) -> (Vec<Token>, Vec<Diagnostic>) {
                         i += 1;
                     }
                     let raw: String = src[start + 2..i].chars().filter(|&c| c != '_').collect();
-                    let val = i64::from_str_radix(&raw, 16).unwrap_or(0);
-                    tokens.push(Token::new(
-                        TokenKind::IntLit(val),
-                        Span::new(file, start as u32, i as u32),
-                    ));
+                    let span = Span::new(file, start as u32, i as u32);
+                    let val = match i64::from_str_radix(&raw, 16) {
+                        Ok(v) => v,
+                        Err(_) => {
+                            diags.push(Diagnostic::error(
+                                "E0104",
+                                format!("invalid or overflowing hexadecimal integer literal `{}`", &src[start..i]),
+                                span,
+                            ));
+                            0
+                        }
+                    };
+                    tokens.push(Token::new(TokenKind::IntLit(val), span));
                 } else if b == b'0' && i + 1 < len && (bytes[i + 1] == b'b' || bytes[i + 1] == b'B') {
                     i += 2;
                     while i < len && (bytes[i] == b'0' || bytes[i] == b'1' || bytes[i] == b'_') {
                         i += 1;
                     }
                     let raw: String = src[start + 2..i].chars().filter(|&c| c != '_').collect();
-                    let val = i64::from_str_radix(&raw, 2).unwrap_or(0);
-                    tokens.push(Token::new(
-                        TokenKind::IntLit(val),
-                        Span::new(file, start as u32, i as u32),
-                    ));
+                    let span = Span::new(file, start as u32, i as u32);
+                    let val = match i64::from_str_radix(&raw, 2) {
+                        Ok(v) => v,
+                        Err(_) => {
+                            diags.push(Diagnostic::error(
+                                "E0104",
+                                format!("invalid or overflowing binary integer literal `{}`", &src[start..i]),
+                                span,
+                            ));
+                            0
+                        }
+                    };
+                    tokens.push(Token::new(TokenKind::IntLit(val), span));
+                } else if b == b'0' && i + 1 < len && (bytes[i + 1] == b'o' || bytes[i + 1] == b'O') {
+                    i += 2;
+                    while i < len && ((b'0'..=b'7').contains(&bytes[i]) || bytes[i] == b'_') {
+                        i += 1;
+                    }
+                    let raw: String = src[start + 2..i].chars().filter(|&c| c != '_').collect();
+                    let span = Span::new(file, start as u32, i as u32);
+                    let val = match i64::from_str_radix(&raw, 8) {
+                        Ok(v) => v,
+                        Err(_) => {
+                            diags.push(Diagnostic::error(
+                                "E0104",
+                                format!("invalid or overflowing octal integer literal `{}`", &src[start..i]),
+                                span,
+                            ));
+                            0
+                        }
+                    };
+                    tokens.push(Token::new(TokenKind::IntLit(val), span));
                 } else {
                     let mut is_float = false;
                     while i < len && (bytes[i].is_ascii_digit() || bytes[i] == b'_') {
@@ -363,29 +514,54 @@ pub fn lex(file: FileId, src: &str) -> (Vec<Token>, Vec<Diagnostic>) {
                         if i < len && (bytes[i] == b'+' || bytes[i] == b'-') {
                             i += 1;
                         }
-                        while i < len && bytes[i].is_ascii_digit() {
+                        let exp_start = i;
+                        while i < len && (bytes[i].is_ascii_digit() || bytes[i] == b'_') {
                             i += 1;
+                        }
+                        if i == exp_start {
+                            diags.push(Diagnostic::error(
+                                "E0105",
+                                format!("float literal `{}` is missing exponent digits", &src[start..i]),
+                                Span::new(file, start as u32, i as u32),
+                            ));
                         }
                     }
                     let raw: String = src[start..i].chars().filter(|&c| c != '_').collect();
+                    let span = Span::new(file, start as u32, i as u32);
                     if is_float {
-                        tokens.push(Token::new(
-                            TokenKind::FloatLit(raw),
-                            Span::new(file, start as u32, i as u32),
-                        ));
+                        if raw.parse::<f64>().is_err() {
+                            diags.push(Diagnostic::error(
+                                "E0105",
+                                format!("invalid floating-point literal `{}`", &src[start..i]),
+                                span,
+                            ));
+                        }
+                        tokens.push(Token::new(TokenKind::FloatLit(raw), span));
                     } else {
-                        let val = raw.parse::<i64>().unwrap_or(0);
-                        tokens.push(Token::new(
-                            TokenKind::IntLit(val),
-                            Span::new(file, start as u32, i as u32),
-                        ));
+                        let val = match raw.parse::<i64>() {
+                            Ok(v) => v,
+                            Err(_) => {
+                                diags.push(Diagnostic::error(
+                                    "E0104",
+                                    format!("integer literal `{}` overflows 64-bit signed integer", &src[start..i]),
+                                    span,
+                                ));
+                                0
+                            }
+                        };
+                        tokens.push(Token::new(TokenKind::IntLit(val), span));
                     }
                 }
             }
-            b'a'..=b'z' | b'A'..=b'Z' | b'_' => {
+            _ if src[i..].chars().next().map(|c| c.is_alphabetic() || c == '_').unwrap_or(false) => {
                 let start = i;
-                while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
-                    i += 1;
+                while i < len {
+                    let Some(c) = src[i..].chars().next() else { break };
+                    if c.is_alphanumeric() || c == '_' {
+                        i += c.len_utf8();
+                    } else {
+                        break;
+                    }
                 }
                 let word = &src[start..i];
                 let kind = match word {
@@ -394,12 +570,18 @@ pub fn lex(file: FileId, src: &str) -> (Vec<Token>, Vec<Diagnostic>) {
                     "func" => TokenKind::Func,
                     "type" => TokenKind::Type,
                     "struct" => TokenKind::Struct,
+                    "interface" => TokenKind::Interface,
+                    "map" => TokenKind::Map,
                     "const" => TokenKind::Const,
                     "var" => TokenKind::Var,
                     "return" => TokenKind::Return,
                     "if" => TokenKind::If,
                     "else" => TokenKind::Else,
                     "for" => TokenKind::For,
+                    "range" => TokenKind::Range,
+                    "switch" => TokenKind::Switch,
+                    "case" => TokenKind::Case,
+                    "default" => TokenKind::Default,
                     "break" => TokenKind::Break,
                     "continue" => TokenKind::Continue,
                     "defer" => TokenKind::Defer,
@@ -411,11 +593,18 @@ pub fn lex(file: FileId, src: &str) -> (Vec<Token>, Vec<Diagnostic>) {
                     "measure" => TokenKind::Measure,
                     "true" => TokenKind::True,
                     "false" => TokenKind::False,
+                    "nil" => TokenKind::Nil,
                     "bool" => TokenKind::Bool,
                     "int" => TokenKind::Int,
+                    "int32" => TokenKind::Int32,
                     "int64" => TokenKind::Int64,
                     "uint" => TokenKind::Uint,
+                    "uint64" => TokenKind::Uint64,
+                    "byte" => TokenKind::Byte,
+                    "rune" => TokenKind::Rune,
+                    "float32" => TokenKind::Float32,
                     "float64" => TokenKind::Float64,
+                    "complex128" => TokenKind::Complex128,
                     "string" => TokenKind::StringTy,
                     "qubit" => TokenKind::Qubit,
                     "qreg" => TokenKind::QReg,
@@ -427,54 +616,71 @@ pub fn lex(file: FileId, src: &str) -> (Vec<Token>, Vec<Diagnostic>) {
             }
             _ => {
                 let start = i;
+                let three = if i + 2 < len {
+                    Some((bytes[i], bytes[i + 1], bytes[i + 2]))
+                } else {
+                    None
+                };
                 let two = if i + 1 < len {
                     Some((bytes[i], bytes[i + 1]))
                 } else {
                     None
                 };
-                let (kind_opt, step) = match two {
-                    Some((b':', b'=')) => (Some(TokenKind::ColonEq), 2),
-                    Some((b'-', b'>')) => (Some(TokenKind::Arrow), 2),
-                    Some((b'+', b'=')) => (Some(TokenKind::PlusEq), 2),
-                    Some((b'-', b'=')) => (Some(TokenKind::MinusEq), 2),
-                    Some((b'+', b'+')) => (Some(TokenKind::PlusPlus), 2),
-                    Some((b'-', b'-')) => (Some(TokenKind::MinusMinus), 2),
-                    Some((b'<', b'<')) => (Some(TokenKind::Shl), 2),
-                    Some((b'>', b'>')) => (Some(TokenKind::Shr), 2),
-                    Some((b'=', b'=')) => (Some(TokenKind::EqEq), 2),
-                    Some((b'!', b'=')) => (Some(TokenKind::NotEq), 2),
-                    Some((b'<', b'=')) => (Some(TokenKind::LtEq), 2),
-                    Some((b'>', b'=')) => (Some(TokenKind::GtEq), 2),
-                    Some((b'&', b'&')) => (Some(TokenKind::AndAnd), 2),
-                    Some((b'|', b'|')) => (Some(TokenKind::OrOr), 2),
-                    _ => {
-                        let single = match b {
-                            b'<' => Some(TokenKind::Lt),
-                            b'>' => Some(TokenKind::Gt),
-                            b'+' => Some(TokenKind::Plus),
-                            b'-' => Some(TokenKind::Minus),
-                            b'*' => Some(TokenKind::Star),
-                            b'/' => Some(TokenKind::Slash),
-                            b'%' => Some(TokenKind::Percent),
-                            b'^' => Some(TokenKind::Caret),
-                            b'&' => Some(TokenKind::Amp),
-                            b'|' => Some(TokenKind::Pipe),
-                            b'!' => Some(TokenKind::Bang),
-                            b'=' => Some(TokenKind::Eq),
-                            b'(' => Some(TokenKind::LParen),
-                            b')' => Some(TokenKind::RParen),
-                            b'[' => Some(TokenKind::LBracket),
-                            b']' => Some(TokenKind::RBracket),
-                            b'{' => Some(TokenKind::LBrace),
-                            b'}' => Some(TokenKind::RBrace),
-                            b',' => Some(TokenKind::Comma),
-                            b';' => Some(TokenKind::Semi),
-                            b':' => Some(TokenKind::Colon),
-                            b'.' => Some(TokenKind::Dot),
-                            _ => None,
-                        };
-                        (single, 1)
-                    }
+                let (kind_opt, step) = match three {
+                    Some((b'.', b'.', b'.')) => (Some(TokenKind::Ellipsis), 3),
+                    Some((b'<', b'<', b'=')) => (Some(TokenKind::ShlEq), 3),
+                    Some((b'>', b'>', b'=')) => (Some(TokenKind::ShrEq), 3),
+                    _ => match two {
+                        Some((b':', b'=')) => (Some(TokenKind::ColonEq), 2),
+                        Some((b'-', b'>')) => (Some(TokenKind::Arrow), 2),
+                        Some((b'+', b'=')) => (Some(TokenKind::PlusEq), 2),
+                        Some((b'-', b'=')) => (Some(TokenKind::MinusEq), 2),
+                        Some((b'*', b'=')) => (Some(TokenKind::StarEq), 2),
+                        Some((b'/', b'=')) => (Some(TokenKind::SlashEq), 2),
+                        Some((b'%', b'=')) => (Some(TokenKind::PercentEq), 2),
+                        Some((b'^', b'=')) => (Some(TokenKind::CaretEq), 2),
+                        Some((b'&', b'=')) => (Some(TokenKind::AmpEq), 2),
+                        Some((b'|', b'=')) => (Some(TokenKind::PipeEq), 2),
+                        Some((b'+', b'+')) => (Some(TokenKind::PlusPlus), 2),
+                        Some((b'-', b'-')) => (Some(TokenKind::MinusMinus), 2),
+                        Some((b'<', b'<')) => (Some(TokenKind::Shl), 2),
+                        Some((b'>', b'>')) => (Some(TokenKind::Shr), 2),
+                        Some((b'=', b'=')) => (Some(TokenKind::EqEq), 2),
+                        Some((b'!', b'=')) => (Some(TokenKind::NotEq), 2),
+                        Some((b'<', b'=')) => (Some(TokenKind::LtEq), 2),
+                        Some((b'>', b'=')) => (Some(TokenKind::GtEq), 2),
+                        Some((b'&', b'&')) => (Some(TokenKind::AndAnd), 2),
+                        Some((b'|', b'|')) => (Some(TokenKind::OrOr), 2),
+                        _ => {
+                            let single = match b {
+                                b'<' => Some(TokenKind::Lt),
+                                b'>' => Some(TokenKind::Gt),
+                                b'+' => Some(TokenKind::Plus),
+                                b'-' => Some(TokenKind::Minus),
+                                b'*' => Some(TokenKind::Star),
+                                b'/' => Some(TokenKind::Slash),
+                                b'%' => Some(TokenKind::Percent),
+                                b'^' => Some(TokenKind::Caret),
+                                b'&' => Some(TokenKind::Amp),
+                                b'|' => Some(TokenKind::Pipe),
+                                b'!' => Some(TokenKind::Bang),
+                                b'~' => Some(TokenKind::Tilde),
+                                b'=' => Some(TokenKind::Eq),
+                                b'(' => Some(TokenKind::LParen),
+                                b')' => Some(TokenKind::RParen),
+                                b'[' => Some(TokenKind::LBracket),
+                                b']' => Some(TokenKind::RBracket),
+                                b'{' => Some(TokenKind::LBrace),
+                                b'}' => Some(TokenKind::RBrace),
+                                b',' => Some(TokenKind::Comma),
+                                b';' => Some(TokenKind::Semi),
+                                b':' => Some(TokenKind::Colon),
+                                b'.' => Some(TokenKind::Dot),
+                                _ => None,
+                            };
+                            (single, 1)
+                        }
+                    },
                 };
                 if let Some(kind) = kind_opt {
                     i += step;
@@ -492,14 +698,13 @@ pub fn lex(file: FileId, src: &str) -> (Vec<Token>, Vec<Diagnostic>) {
         }
     }
 
-    // End-of-file also triggers Go ASI if the final token can end a statement.
     maybe_insert_asi(&mut tokens, len as u32);
     tokens.push(Token::new(
         TokenKind::Eof,
         Span::new(file, len as u32, len as u32),
     ));
 
-    (tokens, diags)
+    (tokens, trivia, diags)
 }
 
 #[cfg(test)]
@@ -512,6 +717,7 @@ mod tests {
 import "std/qft"
 
 func Oracle(x qint[4], target qubit) qfree {
+    var count int
     flag := qalloc()
     defer adj Compute(x) -> flag
     return
@@ -521,27 +727,31 @@ func Oracle(x qint[4], target qubit) qfree {
         assert!(diags.is_empty(), "unexpected lexer errors: {:?}", diags);
 
         let virtual_semis = tokens.iter().filter(|t| t.is_virtual_semi).count();
-        // Lines triggering ASI:
-        // 1. `package main` -> Ident("main") -> ;
-        // 2. `import "std/qft"` -> StringLit -> ;
-        // 3. `func Oracle(...) qfree {` -> `{` does NOT trigger ASI!
-        // 4. `flag := qalloc()` -> `)` -> ;
-        // 5. `defer adj Compute(x) -> flag` -> Ident("flag") -> ;
-        // 6. `return` -> Return -> ;
-        // 7. `}` -> `}` -> ;
-        assert_eq!(virtual_semis, 6);
+        // package main; import "std/qft"; var count int; flag := qalloc(); defer adj ... -> flag; return; };
+        assert_eq!(virtual_semis, 7);
     }
 
     #[test]
     fn test_no_asi_after_operators_or_open_delims() {
-        let src = "func Add(\n a int,\n b int\n) -> int {\n return a +\n b\n}";
+        let src = "func Add(\n a int,\n b int,\n) -> int {\n return a +\n b\n}";
         let (tokens, diags) = lex(FileId(0), src);
         assert!(diags.is_empty());
-        // Semicolons should only appear after `b` (on line `return a +\n b`) and `}`
         let semis: Vec<_> = tokens
             .iter()
             .filter(|t| t.kind == TokenKind::Semi)
             .collect();
         assert_eq!(semis.len(), 2);
+    }
+
+    #[test]
+    fn test_octal_overflow_trivia_and_escapes() {
+        let src = "// header comment\n/* block */\nvar a = 0o755\nvar s = \"\\x41\\u03C0\"\nvar big = 99999999999999999999999\n";
+        let (tokens, trivia, diags) = lex_with_trivia(FileId(0), src);
+        assert_eq!(trivia.len(), 2);
+        assert_eq!(trivia[0].kind, TriviaKind::LineComment);
+        assert_eq!(trivia[1].kind, TriviaKind::BlockComment);
+        assert!(tokens.iter().any(|t| t.kind == TokenKind::IntLit(0o755)));
+        assert!(tokens.iter().any(|t| t.kind == TokenKind::StringLit("Aπ".to_owned())));
+        assert!(diags.iter().any(|d| d.code == "E0104"));
     }
 }

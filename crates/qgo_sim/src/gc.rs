@@ -141,22 +141,40 @@ impl ClassicalHeapGC {
         )
     }
 
-    /// Updates a field edge inside an existing heap struct object (write barrier).
+    /// Updates a field edge inside an existing heap struct object (Dijkstra tri-color write barrier).
     pub fn set_struct_field(
         &mut self,
         handle: GcHandle,
         field: &str,
         child: Option<GcHandle>,
     ) {
+        let parent_is_black = matches!(
+            self.arena.get(handle.0),
+            Some(Some(HeapSlot { color: GcColor::Black, .. }))
+        );
         if let Some(Some(slot)) = self.arena.get_mut(handle.0) {
             if let HeapObjKind::Struct { fields, .. } = &mut slot.kind {
                 fields.insert(field.to_owned(), child);
             }
         }
+        // Strong Tri-Color Invariant (Dijkstra write barrier): Black -> White shades White to Gray
+        if parent_is_black {
+            if let Some(GcHandle(cid)) = child {
+                if let Some(Some(cslot)) = self.arena.get_mut(cid) {
+                    if cslot.color == GcColor::White {
+                        cslot.color = GcColor::Gray;
+                    }
+                }
+            }
+        }
     }
 
-    /// Updates an element edge inside an existing heap slice object (write barrier).
+    /// Updates an element edge inside an existing heap slice object (Dijkstra tri-color write barrier).
     pub fn set_slice_elem(&mut self, handle: GcHandle, index: usize, child: Option<GcHandle>) {
+        let parent_is_black = matches!(
+            self.arena.get(handle.0),
+            Some(Some(HeapSlot { color: GcColor::Black, .. }))
+        );
         if let Some(Some(slot)) = self.arena.get_mut(handle.0) {
             if let HeapObjKind::Slice { children, len } = &mut slot.kind {
                 if index >= children.len() {
@@ -164,6 +182,15 @@ impl ClassicalHeapGC {
                     *len = children.len();
                 }
                 children[index] = child;
+            }
+        }
+        if parent_is_black {
+            if let Some(GcHandle(cid)) = child {
+                if let Some(Some(cslot)) = self.arena.get_mut(cid) {
+                    if cslot.color == GcColor::White {
+                        cslot.color = GcColor::Gray;
+                    }
+                }
             }
         }
     }
@@ -177,10 +204,8 @@ impl ClassicalHeapGC {
     /// Returns the number of unreachable objects swept during this cycle.
     pub fn collect_garbage(&mut self, roots: &[GcHandle]) -> usize {
         // Phase 1: Reset all live arena slots to White
-        for slot_opt in &mut self.arena {
-            if let Some(slot) = slot_opt {
-                slot.color = GcColor::White;
-            }
+        for slot in self.arena.iter_mut().flatten() {
+            slot.color = GcColor::White;
         }
 
         // Shade root objects Gray and push onto the marking worklist

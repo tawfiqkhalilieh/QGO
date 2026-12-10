@@ -2,6 +2,18 @@
 //! `ctrl`-conjugation $U \cdot (\text{ctrl}_c V) \cdot U^\dagger$, and Pass 4 Quantum Expression
 //! & Arithmetic synthesis using Cuccaro ripple-carry or Draper QFT adders).
 
+pub mod arith;
+pub mod passes;
+
+pub use arith::{
+    synthesize_const_adder, synthesize_const_comparator, synthesize_mod_adder,
+    synthesize_multiplier, synthesize_reg_comparator,
+};
+pub use passes::{
+    estimate_surface_code, gates_commute, synthesize_clifford_t, try_fuse_gates,
+    SurfaceCodeEstimate,
+};
+
 use std::collections::HashMap;
 use qgo_mir::{
     apply_controls_to_stmt, invert_stmts, MirFunc, MirGateKind, MirModule, MirStmt,
@@ -17,7 +29,7 @@ pub enum SynthMode {
     Depth,
 }
 
-/// Resource estimation report for a compiled `MirModule`.
+/// Resource estimation report for a compiled `MirModule` or `MirFunc`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ResourceReport {
     pub logical_qubits: usize,
@@ -27,6 +39,7 @@ pub struct ResourceReport {
     pub two_qubit_gates: usize,
     pub toffoli_gates: usize,
     pub t_count: usize,
+    pub t_depth: usize,
     pub circuit_depth: usize,
 }
 
@@ -163,10 +176,27 @@ impl AncillaPoolRecycler {
                     then_body,
                     else_body,
                 } => {
+                    // CFG-aware branch pooling: save pool state before branches and intersect afterwards
+                    let saved_pool = self.free_pool.clone();
+                    let saved_alias = self.reg_alias.clone();
+                    let new_then = self.recycle_block(then_body);
+                    let then_pool = self.free_pool.clone();
+
+                    self.free_pool = saved_pool;
+                    self.reg_alias = saved_alias;
+                    let new_else = self.recycle_block(else_body);
+                    let else_pool = self.free_pool.clone();
+
+                    // Only wires guaranteed free on BOTH branches stay in the post-merge free pool
+                    self.free_pool = then_pool
+                        .into_iter()
+                        .filter(|entry| else_pool.contains(entry))
+                        .collect();
+
                     out.push(MirStmt::ClassicalIf {
                         cond_var,
-                        then_body: self.recycle_block(then_body),
-                        else_body: self.recycle_block(else_body),
+                        then_body: new_then,
+                        else_body: new_else,
                     });
                 }
                 MirStmt::While { cond_var, body } => {
@@ -224,6 +254,15 @@ pub fn flatten_conjugates(stmts: &[MirStmt]) -> Vec<MirStmt> {
 
 /// Pass 4: Quantum Expression & Arithmetic Lowering (`if <qfree_expr> { Body }` and `qint[N]` adders).
 fn lower_quantum_expressions(stmts: Vec<MirStmt>, mode: SynthMode) -> Vec<MirStmt> {
+    let mut cmp_uid = 0usize;
+    lower_quantum_expressions_inner(stmts, mode, &mut cmp_uid)
+}
+
+fn lower_quantum_expressions_inner(
+    stmts: Vec<MirStmt>,
+    mode: SynthMode,
+    cmp_uid: &mut usize,
+) -> Vec<MirStmt> {
     let mut out = Vec::with_capacity(stmts.len());
     for stmt in stmts {
         match stmt {
@@ -232,41 +271,53 @@ fn lower_quantum_expressions(stmts: Vec<MirStmt>, mode: SynthMode) -> Vec<MirStm
                 lhs_reg,
                 rhs_reg,
                 width,
-            } => match op {
-                QuantumCmpKind::Add => match mode {
-                    SynthMode::Width => out.extend(synthesize_cuccaro_adder(&lhs_reg, &rhs_reg, width)),
-                    SynthMode::Depth => out.extend(synthesize_draper_qft_adder(&lhs_reg, &rhs_reg, width)),
-                },
-                QuantumCmpKind::Sub => {
-                    let add_stmts = match mode {
+                controls,
+            } => {
+                let mut lowered = match op {
+                    QuantumCmpKind::Add => match mode {
                         SynthMode::Width => synthesize_cuccaro_adder(&lhs_reg, &rhs_reg, width),
                         SynthMode::Depth => synthesize_draper_qft_adder(&lhs_reg, &rhs_reg, width),
-                    };
-                    out.extend(invert_stmts(&add_stmts));
-                }
-                QuantumCmpKind::Xor => {
-                    for bit in 0..width {
-                        out.push(MirStmt::Gate {
+                    },
+                    QuantumCmpKind::Sub => {
+                        let add_stmts = match mode {
+                            SynthMode::Width => synthesize_cuccaro_adder(&lhs_reg, &rhs_reg, width),
+                            SynthMode::Depth => synthesize_draper_qft_adder(&lhs_reg, &rhs_reg, width),
+                        };
+                        invert_stmts(&add_stmts)
+                    }
+                    QuantumCmpKind::Xor => (0..width)
+                        .map(|bit| MirStmt::Gate {
                             kind: MirGateKind::X,
                             controls: vec![QubitWire::new(lhs_reg.clone(), bit)],
                             targets: vec![QubitWire::new(rhs_reg.clone(), bit)],
-                        });
-                    }
+                        })
+                        .collect(),
+                    _ => match mode {
+                        SynthMode::Width => synthesize_cuccaro_adder(&lhs_reg, &rhs_reg, width),
+                        SynthMode::Depth => synthesize_draper_qft_adder(&lhs_reg, &rhs_reg, width),
+                    },
+                };
+                if !controls.is_empty() {
+                    lowered = lowered
+                        .into_iter()
+                        .map(|s| apply_controls_to_stmt(s, &controls))
+                        .collect();
                 }
-                _ => match mode {
-                    SynthMode::Width => out.extend(synthesize_cuccaro_adder(&lhs_reg, &rhs_reg, width)),
-                    SynthMode::Depth => out.extend(synthesize_draper_qft_adder(&lhs_reg, &rhs_reg, width)),
-                },
-            },
+                out.extend(lowered);
+            }
             MirStmt::QuantumIf {
                 op,
                 lhs_reg,
                 rhs_reg,
                 rhs_const,
                 width,
+                controls,
                 then_body,
+                else_body,
             } => {
-                let flag_reg = format!("__cmp_flag_{}", lhs_reg);
+                *cmp_uid += 1;
+                let uid = *cmp_uid;
+                let flag_reg = format!("__cmp_flag_{}_{}", lhs_reg, uid);
                 let flag_wire = QubitWire::new(flag_reg.clone(), 0);
 
                 out.push(MirStmt::QAlloc {
@@ -275,10 +326,10 @@ fn lower_quantum_expressions(stmts: Vec<MirStmt>, mode: SynthMode) -> Vec<MirStm
                     is_ancilla: true,
                 });
 
-                // Synthesize reversible comparator/arithmetic into `compute` block
+                // Synthesize polynomial-time O(n) reversible comparator into `compute` block!
                 let mut compute = Vec::new();
-                if let (Some(r_reg), Some(_)) = (&rhs_reg, rhs_const) {
-                    // `if lhs_reg + r_reg <op> cval`: add `r_reg` into `lhs_reg` inside `compute`
+                if let (Some(r_reg), Some(cval)) = (&rhs_reg, rhs_const) {
+                    // `if lhs_reg + r_reg <op> cval`: add `r_reg` into `lhs_reg`, then O(n) compare against `cval`
                     match mode {
                         SynthMode::Width => {
                             compute.extend(synthesize_cuccaro_adder(r_reg, &lhs_reg, width))
@@ -287,68 +338,52 @@ fn lower_quantum_expressions(stmts: Vec<MirStmt>, mode: SynthMode) -> Vec<MirStm
                             compute.extend(synthesize_draper_qft_adder(r_reg, &lhs_reg, width))
                         }
                     }
+                    compute.extend(synthesize_const_comparator(
+                        &op, &lhs_reg, cval, width, &flag_wire, uid,
+                    ));
                 } else if let (Some(r_reg), None) = (&rhs_reg, rhs_const) {
-                    // Register-to-register comparison `if lhs_reg == r_reg`: XOR `r_reg` into `lhs_reg`
-                    for bit in 0..width {
-                        compute.push(MirStmt::Gate {
-                            kind: MirGateKind::X,
-                            controls: vec![QubitWire::new(r_reg.clone(), bit)],
-                            targets: vec![QubitWire::new(lhs_reg.clone(), bit)],
-                        });
-                    }
+                    // Register-to-register O(n) comparator: `if lhs_reg <op> r_reg`
+                    compute.extend(synthesize_reg_comparator(
+                        &op, &lhs_reg, r_reg, width, &flag_wire, uid,
+                    ));
+                } else {
+                    // Register-to-constant O(n) comparator: `if lhs_reg <op> cval`
+                    let cval = rhs_const.unwrap_or(0);
+                    compute.extend(synthesize_const_comparator(
+                        &op, &lhs_reg, cval, width, &flag_wire, uid,
+                    ));
                 }
 
-                let effective_const = rhs_const.unwrap_or(0);
-                let max_basis = 1i64 << width.min(8);
-                let matching_values: Vec<i64> = (0..max_basis)
-                    .filter(|&v| match op {
-                        QuantumCmpKind::Eq => v == effective_const,
-                        QuantumCmpKind::Lt => v < effective_const,
-                        QuantumCmpKind::Gt => v > effective_const,
-                        _ => v == effective_const,
-                    })
+                // Controlled body conditioned on `flag_wire` + any enclosing `controls`
+                let mut action_ctrls = controls.clone();
+                action_ctrls.push(flag_wire.clone());
+
+                let lowered_then = lower_quantum_expressions_inner(then_body, mode, cmp_uid);
+                let mut action: Vec<MirStmt> = lowered_then
+                    .into_iter()
+                    .map(|s| apply_controls_to_stmt(s, &action_ctrls))
                     .collect();
 
-                for val in matching_values {
-                    for bit in 0..width {
-                        if ((val >> bit) & 1) == 0 {
-                            compute.push(MirStmt::Gate {
-                                kind: MirGateKind::X,
-                                controls: vec![],
-                                targets: vec![QubitWire::new(lhs_reg.clone(), bit)],
-                            });
-                        }
-                    }
-                    let ctrls: Vec<QubitWire> = (0..width)
-                        .map(|b| QubitWire::new(lhs_reg.clone(), b))
-                        .collect();
-                    compute.push(MirStmt::Gate {
+                if !else_body.is_empty() {
+                    let lowered_else = lower_quantum_expressions_inner(else_body, mode, cmp_uid);
+                    action.push(MirStmt::Gate {
                         kind: MirGateKind::X,
-                        controls: ctrls,
+                        controls: vec![],
                         targets: vec![flag_wire.clone()],
                     });
-                    for bit in (0..width).rev() {
-                        if ((val >> bit) & 1) == 0 {
-                            compute.push(MirStmt::Gate {
-                                kind: MirGateKind::X,
-                                controls: vec![],
-                                targets: vec![QubitWire::new(lhs_reg.clone(), bit)],
-                            });
-                        }
+                    for s in lowered_else {
+                        action.push(apply_controls_to_stmt(s, &action_ctrls));
                     }
+                    action.push(MirStmt::Gate {
+                        kind: MirGateKind::X,
+                        controls: vec![],
+                        targets: vec![flag_wire.clone()],
+                    });
                 }
 
-                // Controlled body conditioned on `flag_wire`
-                let lowered_then = lower_quantum_expressions(then_body, mode);
-                let controlled_then: Vec<MirStmt> = lowered_then
-                    .into_iter()
-                    .map(|s| apply_controls_to_stmt(s, std::slice::from_ref(&flag_wire)))
-                    .collect();
-
-                // Wrap evaluation, controlled body, and automatic uncomputation in a `Conjugate` node!
                 out.push(MirStmt::Conjugate {
                     compute,
-                    action: controlled_then,
+                    action,
                     target: Some(flag_reg.clone()),
                 });
                 out.push(MirStmt::QFree {
@@ -362,8 +397,8 @@ fn lower_quantum_expressions(stmts: Vec<MirStmt>, mode: SynthMode) -> Vec<MirStm
                 target,
             } => {
                 out.push(MirStmt::Conjugate {
-                    compute: lower_quantum_expressions(compute, mode),
-                    action: lower_quantum_expressions(action, mode),
+                    compute: lower_quantum_expressions_inner(compute, mode, cmp_uid),
+                    action: lower_quantum_expressions_inner(action, mode, cmp_uid),
                     target,
                 });
             }
@@ -532,59 +567,6 @@ fn cancel_inverses_recursive(stmts: Vec<MirStmt>) -> Vec<MirStmt> {
     cancel_inverses_peephole(mapped)
 }
 
-fn gates_disjoint(
-    c1: &[QubitWire],
-    t1: &[QubitWire],
-    c2: &[QubitWire],
-    t2: &[QubitWire],
-) -> bool {
-    let iter1 = c1.iter().chain(t1.iter());
-    for w1 in iter1 {
-        if c2.contains(w1) || t2.contains(w1) {
-            return false;
-        }
-    }
-    true
-}
-
-fn try_merge_rotations(k1: &MirGateKind, k2: &MirGateKind) -> Option<Option<MirGateKind>> {
-    match (k1, k2) {
-        (MirGateKind::Rx(a), MirGateKind::Rx(b)) => {
-            let sum = a + b;
-            Some(if sum.abs() < 1e-12 {
-                None
-            } else {
-                Some(MirGateKind::Rx(sum))
-            })
-        }
-        (MirGateKind::Ry(a), MirGateKind::Ry(b)) => {
-            let sum = a + b;
-            Some(if sum.abs() < 1e-12 {
-                None
-            } else {
-                Some(MirGateKind::Ry(sum))
-            })
-        }
-        (MirGateKind::Rz(a), MirGateKind::Rz(b)) => {
-            let sum = a + b;
-            Some(if sum.abs() < 1e-12 {
-                None
-            } else {
-                Some(MirGateKind::Rz(sum))
-            })
-        }
-        (MirGateKind::Phase(a), MirGateKind::Phase(b)) => {
-            let sum = a + b;
-            Some(if sum.abs() < 1e-12 {
-                None
-            } else {
-                Some(MirGateKind::Phase(sum))
-            })
-        }
-        _ => None,
-    }
-}
-
 fn cancel_inverses_peephole(stmts: Vec<MirStmt>) -> Vec<MirStmt> {
     let mut stack: Vec<MirStmt> = Vec::with_capacity(stmts.len());
     for stmt in stmts {
@@ -594,7 +576,7 @@ fn cancel_inverses_peephole(stmts: Vec<MirStmt>) -> Vec<MirStmt> {
             targets: ref t2,
         } = stmt
         {
-            // Scan backwards through `stack` past any gates acting on completely disjoint wires
+            // Scan backwards through `stack` past any algebraically commuting gates
             let mut match_idx = None;
             let mut merged_replacement = None;
             for idx in (0..stack.len()).rev() {
@@ -605,17 +587,14 @@ fn cancel_inverses_peephole(stmts: Vec<MirStmt>) -> Vec<MirStmt> {
                         targets: t1,
                     } => {
                         if c1 == c2 && t1 == t2 {
-                            if k1.is_inverse_of(k2) {
+                            if let Some(fused) = try_fuse_gates(k1, k2) {
                                 match_idx = Some(idx);
-                                break;
-                            } else if let Some(merged) = try_merge_rotations(k1, k2) {
-                                match_idx = Some(idx);
-                                merged_replacement = merged;
+                                merged_replacement = fused;
                                 break;
                             } else {
                                 break;
                             }
-                        } else if !gates_disjoint(c1, t1, c2, t2) {
+                        } else if !gates_commute(k1, c1, t1, k2, c2, t2) {
                             break;
                         }
                     }
@@ -640,32 +619,262 @@ fn cancel_inverses_peephole(stmts: Vec<MirStmt>) -> Vec<MirStmt> {
     stack
 }
 
+/// Decomposes all controlled gates (`controls.len() >= 1` for non-CX/CCX gates, and
+/// `controls.len() >= 3` for multi-controlled X) into exact sequences of 1-qubit gates,
+/// `CX`, `CCX`, and `Swap` with clean ancillas uncomputed back to $|0\rangle$.
+pub fn decompose_multi_controlled(stmts: &[MirStmt]) -> Vec<MirStmt> {
+    let mut counter = 0usize;
+    decompose_mc_inner(stmts, &mut counter)
+}
+
+fn decompose_single_controlled(
+    kind: &MirGateKind,
+    c: QubitWire,
+    targets: &[QubitWire],
+    out: &mut Vec<MirStmt>,
+) {
+    let g1 = |k: MirGateKind, t: QubitWire| MirStmt::Gate {
+        kind: k,
+        controls: vec![],
+        targets: vec![t],
+    };
+    let cx = |ctrl: QubitWire, tgt: QubitWire| MirStmt::Gate {
+        kind: MirGateKind::X,
+        controls: vec![ctrl],
+        targets: vec![tgt],
+    };
+
+    if matches!(kind, MirGateKind::Swap) && targets.len() >= 2 {
+        let a = targets[0].clone();
+        let b = targets[1].clone();
+        out.push(cx(b.clone(), a.clone()));
+        out.push(MirStmt::Gate {
+            kind: MirGateKind::X,
+            controls: vec![c, a.clone()],
+            targets: vec![b.clone()],
+        });
+        out.push(cx(b, a));
+        return;
+    }
+
+    let Some(t) = targets.first().cloned() else { return };
+    match kind {
+        MirGateKind::X => out.push(cx(c, t)),
+        MirGateKind::Z => {
+            out.push(g1(MirGateKind::H, t.clone()));
+            out.push(cx(c, t.clone()));
+            out.push(g1(MirGateKind::H, t));
+        }
+        MirGateKind::Y => {
+            out.push(g1(MirGateKind::Sdg, t.clone()));
+            out.push(cx(c, t.clone()));
+            out.push(g1(MirGateKind::S, t));
+        }
+        MirGateKind::H => {
+            let angle = std::f64::consts::FRAC_PI_4;
+            out.push(g1(MirGateKind::Ry(angle), t.clone()));
+            out.push(cx(c, t.clone()));
+            out.push(g1(MirGateKind::Ry(-angle), t));
+        }
+        MirGateKind::S => {
+            decompose_single_controlled(&MirGateKind::Phase(std::f64::consts::FRAC_PI_2), c, &[t], out);
+        }
+        MirGateKind::Sdg => {
+            decompose_single_controlled(&MirGateKind::Phase(-std::f64::consts::FRAC_PI_2), c, &[t], out);
+        }
+        MirGateKind::T => {
+            decompose_single_controlled(&MirGateKind::Phase(std::f64::consts::FRAC_PI_4), c, &[t], out);
+        }
+        MirGateKind::Tdg => {
+            decompose_single_controlled(&MirGateKind::Phase(-std::f64::consts::FRAC_PI_4), c, &[t], out);
+        }
+        MirGateKind::Phase(theta) => {
+            let half = theta / 2.0;
+            out.push(g1(MirGateKind::Phase(half), c.clone()));
+            out.push(g1(MirGateKind::Phase(half), t.clone()));
+            out.push(cx(c.clone(), t.clone()));
+            out.push(g1(MirGateKind::Phase(-half), t.clone()));
+            out.push(cx(c, t));
+        }
+        MirGateKind::Rz(theta) => {
+            let half = theta / 2.0;
+            out.push(g1(MirGateKind::Rz(half), t.clone()));
+            out.push(cx(c.clone(), t.clone()));
+            out.push(g1(MirGateKind::Rz(-half), t.clone()));
+            out.push(cx(c, t));
+        }
+        MirGateKind::Ry(theta) => {
+            let half = theta / 2.0;
+            out.push(g1(MirGateKind::Ry(half), t.clone()));
+            out.push(cx(c.clone(), t.clone()));
+            out.push(g1(MirGateKind::Ry(-half), t.clone()));
+            out.push(cx(c, t));
+        }
+        MirGateKind::Rx(theta) => {
+            out.push(g1(MirGateKind::H, t.clone()));
+            decompose_single_controlled(&MirGateKind::Rz(*theta), c, std::slice::from_ref(&t), out);
+            out.push(g1(MirGateKind::H, t));
+        }
+        MirGateKind::Swap => {}
+    }
+}
+
+fn decompose_mc_inner(stmts: &[MirStmt], counter: &mut usize) -> Vec<MirStmt> {
+    let mut out = Vec::with_capacity(stmts.len());
+    for stmt in stmts {
+        match stmt {
+            MirStmt::Gate {
+                kind,
+                controls,
+                targets,
+            } => {
+                if controls.is_empty()
+                    || (matches!(kind, MirGateKind::X) && controls.len() <= 2)
+                {
+                    out.push(stmt.clone());
+                } else if controls.len() == 1 {
+                    decompose_single_controlled(kind, controls[0].clone(), targets, &mut out);
+                } else {
+                    // V-chain ancilla cascade reducing `k >= 2` controls into 1 wire `top_ctrl`
+                    let k = controls.len();
+                    let anc_count = if matches!(kind, MirGateKind::X) {
+                        k - 2
+                    } else {
+                        k - 1
+                    };
+                    let anc_reg = format!("__mc_anc_{}", *counter);
+                    *counter += 1;
+                    out.push(MirStmt::QAlloc {
+                        reg: anc_reg.clone(),
+                        size: anc_count,
+                        is_ancilla: true,
+                    });
+
+                    let mut compute_ccxs = Vec::with_capacity(anc_count);
+                    compute_ccxs.push(MirStmt::Gate {
+                        kind: MirGateKind::X,
+                        controls: vec![controls[0].clone(), controls[1].clone()],
+                        targets: vec![QubitWire::new(anc_reg.clone(), 0)],
+                    });
+                    for idx in 1..anc_count {
+                        compute_ccxs.push(MirStmt::Gate {
+                            kind: MirGateKind::X,
+                            controls: vec![
+                                QubitWire::new(anc_reg.clone(), idx - 1),
+                                controls[idx + 1].clone(),
+                            ],
+                            targets: vec![QubitWire::new(anc_reg.clone(), idx)],
+                        });
+                    }
+
+                    out.extend(compute_ccxs.clone());
+                    let top_anc = QubitWire::new(anc_reg.clone(), anc_count - 1);
+                    if matches!(kind, MirGateKind::X) {
+                        // Final CCX(top_anc, controls[k - 1], target)
+                        if let Some(t) = targets.first() {
+                            out.push(MirStmt::Gate {
+                                kind: MirGateKind::X,
+                                controls: vec![top_anc, controls[k - 1].clone()],
+                                targets: vec![t.clone()],
+                            });
+                        }
+                    } else {
+                        decompose_single_controlled(kind, top_anc, targets, &mut out);
+                    }
+                    // Uncompute ancillas in reverse order
+                    for ccx in compute_ccxs.into_iter().rev() {
+                        out.push(ccx);
+                    }
+                    out.push(MirStmt::QFree {
+                        reg: anc_reg,
+                        size: anc_count,
+                    });
+                }
+            }
+            MirStmt::ClassicalIf {
+                cond_var,
+                then_body,
+                else_body,
+            } => {
+                out.push(MirStmt::ClassicalIf {
+                    cond_var: cond_var.clone(),
+                    then_body: decompose_mc_inner(then_body, counter),
+                    else_body: decompose_mc_inner(else_body, counter),
+                });
+            }
+            MirStmt::While { cond_var, body } => {
+                out.push(MirStmt::While {
+                    cond_var: cond_var.clone(),
+                    body: decompose_mc_inner(body, counter),
+                });
+            }
+            other => out.push(other.clone()),
+        }
+    }
+    out
+}
+
+/// Computes static quantum resource estimates (`qgo estimate`) for a single [`MirFunc`]
+/// including true DAG critical-path circuit depth and T-depth.
+pub fn estimate_func_resources(func: &MirFunc) -> ResourceReport {
+    let mut report = ResourceReport::default();
+    for p in &func.params {
+        if p.is_quantum {
+            report.logical_qubits += p.width;
+        }
+    }
+    let flat = flatten_conjugates(&func.body);
+    let mut live_anc = 0usize;
+    let mut peak_anc = 0usize;
+    let mut total_anc_allocs = 0usize;
+    let mut wire_depth: HashMap<QubitWire, usize> = HashMap::new();
+    let mut wire_t_depth: HashMap<QubitWire, usize> = HashMap::new();
+
+    for s in &flat {
+        accumulate_stmt_resources(
+            s,
+            &mut report,
+            &mut live_anc,
+            &mut peak_anc,
+            &mut total_anc_allocs,
+            &mut wire_depth,
+            &mut wire_t_depth,
+        );
+    }
+    report.ancilla_qubits = peak_anc;
+    report.recycled_ancillas = total_anc_allocs.saturating_sub(peak_anc);
+    report.circuit_depth = wire_depth.values().copied().max().unwrap_or(0);
+    report.t_depth = wire_t_depth.values().copied().max().unwrap_or(0);
+    report
+}
+
 /// Computes static quantum resource estimates (`qgo estimate`) across a `MirModule`.
+/// Skips `Test*` driver wrappers when non-test functions exist to avoid double-counting inlined circuits.
 pub fn estimate_resources(module: &MirModule) -> ResourceReport {
+    let has_non_test = module.funcs.iter().any(|f| !f.name.starts_with("Test"));
     let mut report = ResourceReport::default();
     for func in &module.funcs {
-        for p in &func.params {
-            if p.is_quantum {
-                report.logical_qubits += p.width;
-            }
+        if has_non_test && func.name.starts_with("Test") {
+            continue;
         }
-        let flat = flatten_conjugates(&func.body);
-        let mut live_anc = 0usize;
-        let mut peak_anc = 0usize;
-        let mut total_anc_allocs = 0usize;
-        for s in &flat {
-            accumulate_stmt_resources(
-                s,
-                &mut report,
-                &mut live_anc,
-                &mut peak_anc,
-                &mut total_anc_allocs,
-            );
-        }
-        report.ancilla_qubits += peak_anc;
-        report.recycled_ancillas += total_anc_allocs.saturating_sub(peak_anc);
+        let fr = estimate_func_resources(func);
+        report.logical_qubits += fr.logical_qubits;
+        report.ancilla_qubits += fr.ancilla_qubits;
+        report.recycled_ancillas += fr.recycled_ancillas;
+        report.single_qubit_gates += fr.single_qubit_gates;
+        report.two_qubit_gates += fr.two_qubit_gates;
+        report.toffoli_gates += fr.toffoli_gates;
+        report.t_count += fr.t_count;
+        report.t_depth = report.t_depth.max(fr.t_depth);
+        report.circuit_depth = report.circuit_depth.max(fr.circuit_depth);
     }
     report
+}
+
+fn is_non_clifford_angle(theta: f64) -> bool {
+    // Multiples of pi/2 are Clifford; multiples of pi/4 are T; anything else requires Gridsynth (~3 log2(1/eps) T-gates)
+    let q = (theta / std::f64::consts::FRAC_PI_4).round();
+    (theta - q * std::f64::consts::FRAC_PI_4).abs() > 1e-9
 }
 
 fn accumulate_stmt_resources(
@@ -674,6 +883,8 @@ fn accumulate_stmt_resources(
     live_anc: &mut usize,
     peak_anc: &mut usize,
     total_anc_allocs: &mut usize,
+    wire_depth: &mut HashMap<QubitWire, usize>,
+    wire_t_depth: &mut HashMap<QubitWire, usize>,
 ) {
     match stmt {
         MirStmt::QAlloc {
@@ -695,18 +906,63 @@ fn accumulate_stmt_resources(
             controls,
             targets,
         } => {
-            report.circuit_depth += 1;
+            // Update DAG critical-path circuit depth across all touched wires
+            let max_in_d = controls
+                .iter()
+                .chain(targets.iter())
+                .map(|w| wire_depth.get(w).copied().unwrap_or(0))
+                .max()
+                .unwrap_or(0);
+            let next_d = max_in_d + 1;
+            for w in controls.iter().chain(targets.iter()) {
+                wire_depth.insert(w.clone(), next_d);
+            }
+
+            let mut gate_t_layers = 0usize;
             let total_wires = controls.len() + targets.len();
             if controls.len() >= 2 {
                 report.toffoli_gates += 1;
-                // Standard Clifford+T decomposition of N-controlled Toffoli uses 7 T-gates for CCX
-                report.t_count += 7 * (controls.len() - 1);
+                let tc = 7 * (controls.len() - 1);
+                report.t_count += tc;
+                gate_t_layers = 3 * (controls.len() - 1);
             } else if total_wires == 2 {
                 report.two_qubit_gates += 1;
+                if let MirGateKind::Phase(theta) | MirGateKind::Rz(theta) | MirGateKind::Rx(theta) | MirGateKind::Ry(theta) = kind {
+                    if is_non_clifford_angle(*theta) {
+                        report.t_count += 30; // ~3*log2(1/1e-3) approximate synthesis cost
+                        gate_t_layers = 30;
+                    }
+                }
             } else {
                 report.single_qubit_gates += 1;
-                if matches!(kind, MirGateKind::T | MirGateKind::Tdg) {
-                    report.t_count += 1;
+                match kind {
+                    MirGateKind::T | MirGateKind::Tdg => {
+                        report.t_count += 1;
+                        gate_t_layers = 1;
+                    }
+                    MirGateKind::Rx(theta) | MirGateKind::Ry(theta) | MirGateKind::Rz(theta) | MirGateKind::Phase(theta) => {
+                        if is_non_clifford_angle(*theta) {
+                            report.t_count += 30;
+                            gate_t_layers = 30;
+                        } else if ((theta / std::f64::consts::FRAC_PI_4).round() as i64).abs() % 2 == 1 {
+                            report.t_count += 1;
+                            gate_t_layers = 1;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+
+            if gate_t_layers > 0 {
+                let max_in_td = controls
+                    .iter()
+                    .chain(targets.iter())
+                    .map(|w| wire_t_depth.get(w).copied().unwrap_or(0))
+                    .max()
+                    .unwrap_or(0);
+                let next_td = max_in_td + gate_t_layers;
+                for w in controls.iter().chain(targets.iter()) {
+                    wire_t_depth.insert(w.clone(), next_td);
                 }
             }
         }
@@ -716,15 +972,15 @@ fn accumulate_stmt_resources(
             ..
         } => {
             for s in then_body {
-                accumulate_stmt_resources(s, report, live_anc, peak_anc, total_anc_allocs);
+                accumulate_stmt_resources(s, report, live_anc, peak_anc, total_anc_allocs, wire_depth, wire_t_depth);
             }
             for s in else_body {
-                accumulate_stmt_resources(s, report, live_anc, peak_anc, total_anc_allocs);
+                accumulate_stmt_resources(s, report, live_anc, peak_anc, total_anc_allocs, wire_depth, wire_t_depth);
             }
         }
         MirStmt::While { body, .. } => {
             for s in body {
-                accumulate_stmt_resources(s, report, live_anc, peak_anc, total_anc_allocs);
+                accumulate_stmt_resources(s, report, live_anc, peak_anc, total_anc_allocs, wire_depth, wire_t_depth);
             }
         }
         _ => {}
@@ -887,5 +1143,59 @@ func SequentialAncillas(x qreg[2]) unitary {
         // with 2 ancilla allocations recycled from the |0> pool!
         assert_eq!(res.ancilla_qubits, 1);
         assert_eq!(res.recycled_ancillas, 2);
+    }
+
+    #[test]
+    fn test_polynomial_16bit_comparator_commutation_clifford_t_and_surface_code() {
+        // 1. 16-bit quantum comparator must use O(n) gates, NOT O(2^16)!
+        let flag = QubitWire::new("flag", 0);
+        let cmp16 = synthesize_const_comparator(&QuantumCmpKind::Gt, "x", 32768, 16, &flag, 1);
+        let flat16 = flatten_conjugates(&cmp16);
+        assert!(
+            flat16.len() < 120,
+            "16-bit O(n) comparator should have <120 ops, got {}",
+            flat16.len()
+        );
+
+        // 2. Commutation-aware fusion: T; CX(ctrl=q0); T => S on q0!
+        let q0 = QubitWire::new("q", 0);
+        let q1 = QubitWire::new("q", 1);
+        let stmts = vec![
+            MirStmt::Gate { kind: MirGateKind::T, controls: vec![], targets: vec![q0.clone()] },
+            MirStmt::Gate { kind: MirGateKind::X, controls: vec![q0.clone()], targets: vec![q1.clone()] },
+            MirStmt::Gate { kind: MirGateKind::T, controls: vec![], targets: vec![q0.clone()] },
+        ];
+        let opt = cancel_inverses_peephole(stmts);
+        assert_eq!(opt.len(), 2, "T gates should commute past CX control and fuse into S: {:?}", opt);
+        assert!(matches!(&opt[0], MirStmt::Gate { kind: MirGateKind::S, .. }));
+
+        // 3. Clifford+T synthesis of CCX emits exactly 7 T/Tdg gates
+        let ccx = vec![MirStmt::Gate {
+            kind: MirGateKind::X,
+            controls: vec![q0.clone(), q1.clone()],
+            targets: vec![QubitWire::new("q", 2)],
+        }];
+        let ct = synthesize_clifford_t(&ccx, 1e-9);
+        let t_gates = ct
+            .iter()
+            .filter(|s| matches!(s, MirStmt::Gate { kind: MirGateKind::T | MirGateKind::Tdg, .. }))
+            .count();
+        assert_eq!(t_gates, 7);
+
+        // 4. Surface-code footprint estimation
+        let rep = ResourceReport {
+            logical_qubits: 100,
+            ancilla_qubits: 20,
+            recycled_ancillas: 50,
+            single_qubit_gates: 500,
+            two_qubit_gates: 1000,
+            toffoli_gates: 200,
+            t_count: 1400,
+            t_depth: 600,
+            circuit_depth: 1200,
+        };
+        let sc = estimate_surface_code(&rep, 1e-3, 1e-2, 1000.0);
+        assert!(sc.code_distance >= 7 && sc.code_distance % 2 == 1);
+        assert!(sc.total_physical_qubits > sc.physical_data_qubits);
     }
 }

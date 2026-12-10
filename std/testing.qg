@@ -1,0 +1,26 @@
+package testing
+
+func AssertTrue(cond bool) int {
+    if !cond {
+        return 1
+    }
+    return 0
+}
+
+func AssertEq(got int, want int) int {
+    if got != want {
+        return 1
+    }
+    return 0
+}
+
+func AssertClose(got float64, want float64, tol float64) int {
+    diff := got - want
+    if diff < 0.0 {
+        diff = -diff
+    }
+    if diff > tol {
+        return 1
+    }
+    return 0
+}

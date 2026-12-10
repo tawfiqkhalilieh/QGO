@@ -53,8 +53,10 @@ Quantum types represent physical or logical qubits governed by unitary quantum m
 | `qfixed[N, M]` | $N$ | Quantum fixed-point number with $N$ total bits and $M$ fractional bits. |
 
 #### Compile-Time Linearity Rules
-1. **No-Cloning Enforcement (`E0400`)**: A quantum variable or register element cannot be copied or assigned by value (`q2 := q1` is rejected at compile time). Quantum values are created exclusively via `qalloc()` or passed as in-place references to quantum gates and functions.
-2. **Disjoint Register Aliasing Check (`E0401`)**: Within any multi-operand quantum gate, `ctrl(...)` modifier, or function call, all quantum arguments must refer to Provably Disjoint Qubit Wires. Passing overlapping wires (e.g., `CX(q, q)`, `ctrl(reg[0]) X(reg[0])`, or `Swap(reg[0:2], reg[1:3])`) is rejected with diagnostic `E0401`.
+1. **Disjoint Register Aliasing Check (`E0400`)**: Within any multi-operand quantum gate, `ctrl(...)` modifier, or function call, all quantum arguments must refer to Provably Disjoint Qubit Wires. Passing overlapping wires (e.g., `CX(q, q)`, `ctrl(reg[0]) X(reg[0])`, or `Swap(reg[0:2], reg[1:3])`) is rejected with diagnostic `E0400`.
+2. **No-Leaked-Ancilla Rule (`E0401`)**: Every local ancilla allocated inside a `unitary` or `qfree` function via `qalloc()` must be provably uncomputed to $\vert 0\rangle$ via `defer adj` (or transferred via `return`) on every CFG exit path; otherwise the compiler emits `E0401`.
+3. **No-Cloning Enforcement (`E0402`)**: A quantum variable, register slice, or struct containing qubits cannot be copied or assigned by value (`q2 := q1` is rejected with `E0402`). Quantum values are created via `qalloc()` and mutated in-place.
+4. **Static Quantum Index Bounds (`E0403`)** & **Active Conjugation Mutation Guard (`E0404`)**: Out-of-bounds static indices/slices are rejected with `E0403`, and mutating or measuring an input register of an active `defer adj` computation before uncomputation completes is rejected with `E0404`.
 
 ---
 
@@ -70,7 +72,7 @@ flowchart LR
 
 ### 3.1 `func Name(...) qfree` (Classical-Reversible Tier)
 - **Allowed Operations**: Basis-preserving classical-reversible permutations ($X$, $CX$, $CCX$, $\text{Swap}$, reversible arithmetic `+=`, `-=`, and calls to other `qfree` functions).
-- **Forbidden Operations**: Superposition-creating or phase gates ($H, S, T, Z, R_x, R_y, R_z, CP$ — rejected with `E0200`) and mid-circuit measurements (`measure` — rejected with `E0201`).
+- **Forbidden Operations**: Superposition-creating or phase gates ($H, S, T, Z, R_x, R_y, R_z, CP$ — rejected with `E0301`) and mid-circuit measurements (`measure` — rejected with `E0302`).
 - **Special Capabilities**:
   - Automatically invertible (`adj`) and controllable (`ctrl`).
   - May be used as the compute oracle in `defer adj CallExpr -> ancilla`.
@@ -78,14 +80,14 @@ flowchart LR
 
 ### 3.2 `func Name(...) unitary` (Coherent Unitary Tier)
 - **Allowed Operations**: All `qfree` operations plus arbitrary coherent unitary gates ($H, Y, Z, S, S^\dagger, T, T^\dagger, R_x(\theta), R_y(\theta), R_z(\theta), P(\theta), CP(\theta)$, Draper QFT arithmetic) and calls to `qfree` or `unitary` functions.
-- **Forbidden Operations**: Non-unitary `measure(q)` (`E0201`), `reset(q)`, or classical I/O (`println`).
+- **Forbidden Operations**: Non-unitary `measure(q)` (`E0302`), `reset(q)` / hybrid function calls (`E0303`), or classical I/O (`println`).
 - **Special Capabilities**:
   - Automatically supports prefix structural adjoint `adj Func(...)` ($U^\dagger$) and controlled execution `ctrl(c1, ...) Func(...)` ($\Lambda_c(U)$).
-  - Every local ancilla allocated inside a `unitary` function via `qalloc()` **must** be uncomputed via `defer adj` before scope exit; otherwise the compiler emits `E0402` (*Uncomputed Ancilla*).
+  - Every local ancilla allocated inside a `unitary` function via `qalloc()` **must** be uncomputed via `defer adj` before scope exit on every CFG path; otherwise the compiler emits `E0401` (*EntangledAncillaLeak*).
 
 ### 3.3 `func Name(...)` (Default / Hybrid Tier)
 - **Allowed Operations**: All `unitary` and `qfree` calls, mid-circuit projective measurements (`m := measure(q)`), qubit reset (`reset(q)`), measurement-conditioned `if` / `for` loops, classical arrays/slices/strings, I/O, and unit test assertions (`assert`, `assert_eq`, `prob_zero`, `prob_basis`, `peek_uint`).
-- **Restrictions**: Cannot be inverted with `adj` (`E0300`) or controlled with `ctrl(...)` (`E0301`) because projective measurement is non-unitary.
+- **Restrictions**: Cannot be inverted with `adj` or controlled with `ctrl(...)` (`E0313`) because projective measurement is non-unitary.
 
 ---
 
@@ -103,7 +105,7 @@ defer adj Oracle(x, flag) -> flag
 Z(flag)
 ```
 The `defer adj CallExpr -> target` statement pairs the preceding forward `CallExpr` ($U$) with its structural inverse ($U^\dagger$) at the end of `target`'s active scope, lowering into a first-class `MirStmt::Conjugate { compute, action, target }` block ($U V U^\dagger$).
-- **Mutation Guard (`E0403`)**: While a `defer adj` is active, any statement in the action block $V$ that mutates or measures an input register of $U$ (except the ancilla `target` itself in phase-kickback or controlled reads) is checked to prevent corrupting the uncomputation.
+- **Mutation Guard (`E0404`)**: While a `defer adj` is active, any non-commuting statement in the action block $V$ that mutates or measures an input register of $U$ (except the ancilla `target` itself) is rejected with `E0404` to prevent corrupting the uncomputation.
 
 ### 4.3 Prefix Modifiers (`adj` and `ctrl`)
 Both statements and call expressions in `qfree` and `unitary` contexts can be prefixed with `adj` and `ctrl(...)`:

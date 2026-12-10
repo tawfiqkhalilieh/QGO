@@ -47,13 +47,15 @@ The HIR linearity and purity checker ([`crates/qgo_hir/src/lib.rs`](../crates/qg
 
 | Code | Invariant | Example Violation Rejected at Compile Time |
 | :--- | :--- | :--- |
-| **`E0200`** | `qfree` Basis-Permutation Purity | Calling `H(q)` or `Rz(0.5, q)` inside a `func ... qfree` function. |
-| **`E0201`** | Unitary Measurement Prohibition | Calling `measure(q)` inside a `unitary` or `qfree` function. |
-| **`E0300` / `E0301`** | Non-Unitary Modifier Prohibition | Applying `adj` or `ctrl(c)` to a hybrid function that performs `measure`. |
-| **`E0400`** | **No-Cloning Theorem** | Assigning a quantum value to another variable (`q2 := q1`). |
-| **`E0401`** | **Disjoint Quantum Register Aliasing** | Passing overlapping wires to a gate or call (`CX(q, q)` or `ctrl(r[0]) X(r[0])`). |
-| **`E0402`** | **Uncomputed Ancilla Leak** | Allocating `flag := qalloc()` in a `unitary` function without `defer adj ... -> flag`. |
-| **`E0403`** | **Active Conjugation Dependency Mutation** | Mutating or measuring an input register $x$ of $U(x, \text{flag})$ before `defer adj U(x, flag)` completes. |
+| **`E0301`** | `qfree` Basis-Permutation Purity | Calling `H(q)` or `Rz(0.5, q)` inside a `func ... qfree` function. |
+| **`E0302`** | Unitary Measurement Prohibition | Calling `measure(q)` inside a `unitary` or `qfree` function. |
+| **`E0303`** | Hybrid Call in Unitary | Calling a hybrid function or `reset(q)` inside a `unitary` function. |
+| **`E0313`** | Non-Unitary Modifier Prohibition | Applying `adj`, `ctrl(c)`, or `defer adj` to a hybrid function. |
+| **`E0400`** | **Disjoint Quantum Register Aliasing** | Passing overlapping wires to a gate or call (`CX(q, q)` or `ctrl(r[0]) X(r[0])`). |
+| **`E0401`** | **Uncomputed Ancilla Leak** | Allocating `flag := qalloc()` in a `unitary`/`qfree` function without `defer adj ... -> flag` on every CFG exit path. |
+| **`E0402`** | **No-Cloning Theorem** | Copying a quantum variable, slice, or struct containing qubits (`q2 := q1`). |
+| **`E0403`** | **Quantum Index Out of Bounds** | Static out-of-bounds index or slice (`reg[99]`). |
+| **`E0404`** | **Active Conjugation Dependency Mutation** | Mutating or measuring an input register $x$ of $U(x, \text{flag})$ before `defer adj U(x, flag)` completes. |
 
 ---
 

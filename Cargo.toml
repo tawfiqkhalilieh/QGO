@@ -4,9 +4,11 @@ members = [
     "crates/qgo_span",
     "crates/qgo_lexer",
     "crates/qgo_syntax",
+    "crates/qgo_pkg",
     "crates/qgo_hir",
     "crates/qgo_mir",
     "crates/qgo_opt",
+    "crates/qgo_transpile",
     "crates/qgo_codegen_qasm",
     "crates/qgo_codegen_qir",
     "crates/qgo_sim",
@@ -15,8 +17,8 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "1.0.0"
 edition = "2021"
 authors = ["Tawfiq Khalilieh <tawfiq@qgo-lang.org>"]
 license = "MIT OR Apache-2.0"
-repository = "https://github.com/tawfiqkhalilieh/qgo"
+repository = "https://github.com/tawfiqkhalilieh/QGO"

@@ -23,9 +23,17 @@ pub enum VmVal {
     Void,
     Int(i64),
     Float(f64),
+    Complex(f64, f64),
     Bool(bool),
     Str(String),
     Slice(Vec<VmVal>, Option<GcHandle>),
+    Map(HashMap<String, VmVal>),
+    Tuple(Vec<VmVal>),
+    Closure {
+        params: Vec<String>,
+        body: Block,
+        env: HashMap<String, VmVal>,
+    },
     Struct(String, HashMap<String, VmVal>, Option<GcHandle>),
     QReg {
         reg: String,
@@ -40,9 +48,12 @@ impl PartialEq for VmVal {
             (VmVal::Void, VmVal::Void) => true,
             (VmVal::Int(a), VmVal::Int(b)) => a == b,
             (VmVal::Float(a), VmVal::Float(b)) => a == b,
+            (VmVal::Complex(ar, ai), VmVal::Complex(br, bi)) => ar == br && ai == bi,
             (VmVal::Bool(a), VmVal::Bool(b)) => a == b,
             (VmVal::Str(a), VmVal::Str(b)) => a == b,
             (VmVal::Slice(a, _), VmVal::Slice(b, _)) => a == b,
+            (VmVal::Map(a), VmVal::Map(b)) => a == b,
+            (VmVal::Tuple(a), VmVal::Tuple(b)) => a == b,
             (VmVal::Struct(na, fa, _), VmVal::Struct(nb, fb, _)) => na == nb && fa == fb,
             (
                 VmVal::QReg {
@@ -122,12 +133,24 @@ impl VmVal {
             VmVal::Str(s) => s.clone(),
             VmVal::Int(n) => n.to_string(),
             VmVal::Float(f) => format!("{}", f),
+            VmVal::Complex(re, im) => format!("({}+{}i)", re, im),
             VmVal::Bool(b) => b.to_string(),
             VmVal::Void => "void".to_owned(),
             VmVal::Slice(items, _) => {
                 let parts: Vec<String> = items.iter().map(|v| v.as_str()).collect();
                 format!("[{}]", parts.join(", "))
             }
+            VmVal::Map(entries) => {
+                let mut pairs: Vec<_> = entries.iter().collect();
+                pairs.sort_by_key(|(k, _)| *k);
+                let s: Vec<String> = pairs.into_iter().map(|(k, v)| format!("{}: {}", k, v.as_str())).collect();
+                format!("map[{}]", s.join(", "))
+            }
+            VmVal::Tuple(items) => {
+                let parts: Vec<String> = items.iter().map(|v| v.as_str()).collect();
+                format!("({})", parts.join(", "))
+            }
+            VmVal::Closure { .. } => "<closure>".to_owned(),
             VmVal::Struct(name, fields, _) => {
                 let mut pairs: Vec<_> = fields.iter().collect();
                 pairs.sort_by_key(|(k, _)| *k);
@@ -178,6 +201,8 @@ pub struct QGoVM {
     /// When `Some`, quantum gates are recorded into this buffer (for `adj` / `ctrl` transform)
     /// before being committed to `self.sim`.
     recording_stack: Vec<Vec<MirStmt>>,
+    /// Per-call-frame stack of classical `defer Call(...)` expressions executed LIFO on return.
+    defer_stack: Vec<Vec<Expr>>,
 }
 
 impl QGoVM {
@@ -195,6 +220,7 @@ impl QGoVM {
             cli_args: Vec::new(),
             next_qreg_id: 0,
             recording_stack: Vec::new(),
+            defer_stack: Vec::new(),
         };
         vm.load_module(ast);
         vm
@@ -290,6 +316,7 @@ impl QGoVM {
                 TopLevelDecl::Func(f) => {
                     self.funcs.insert(f.name.clone(), f.clone());
                 }
+                TopLevelDecl::TypeAlias(_) | TopLevelDecl::Interface(_) => {}
             }
         }
     }
@@ -297,9 +324,17 @@ impl QGoVM {
     fn default_val_for_type(&mut self, ty: &TypeExpr) -> VmVal {
         match ty {
             TypeExpr::Bool => VmVal::Bool(false),
-            TypeExpr::Int | TypeExpr::Int64 | TypeExpr::Uint => VmVal::Int(0),
-            TypeExpr::Float64 => VmVal::Float(0.0),
+            TypeExpr::Int
+            | TypeExpr::Int32
+            | TypeExpr::Int64
+            | TypeExpr::Uint
+            | TypeExpr::Uint64
+            | TypeExpr::Byte
+            | TypeExpr::Rune => VmVal::Int(0),
+            TypeExpr::Float32 | TypeExpr::Float64 => VmVal::Float(0.0),
+            TypeExpr::Complex128 => VmVal::Complex(0.0, 0.0),
             TypeExpr::StringTy => VmVal::Str(String::new()),
+            TypeExpr::Map(_, _) => VmVal::Map(HashMap::new()),
             TypeExpr::Slice(_) => self.alloc_slice_val(Vec::new()),
             TypeExpr::Array(c, inner) => {
                 let n = c.resolve_static(&self.const_uints).unwrap_or(0);
@@ -382,7 +417,13 @@ impl QGoVM {
             vars.insert(param.name.clone(), val);
         }
 
+        self.defer_stack.push(Vec::new());
         let sig = self.exec_block(&func.body, &mut vars)?;
+        if let Some(defers) = self.defer_stack.pop() {
+            for call_expr in defers.into_iter().rev() {
+                let _ = self.eval_expr(&call_expr, &mut vars)?;
+            }
+        }
         let ret_val = match sig {
             FlowSignal::Return(v) => v,
             _ => VmVal::Void,
@@ -537,7 +578,159 @@ impl QGoVM {
                 self.assign_lvalue(target, rhs_val, vars)?;
                 Ok(FlowSignal::None)
             }
+            Stmt::MultiDecl { names, init, .. } => {
+                let val = self.eval_expr(init, vars)?;
+                let elems = match val {
+                    VmVal::Tuple(v) => v,
+                    other => vec![other],
+                };
+                for (i, name) in names.iter().enumerate() {
+                    if name == "_" {
+                        continue;
+                    }
+                    let v = elems.get(i).cloned().unwrap_or(VmVal::Void);
+                    vars.insert(name.clone(), v);
+                }
+                Ok(FlowSignal::None)
+            }
+            Stmt::MultiAssign { targets, value, .. } => {
+                let val = self.eval_expr(value, vars)?;
+                let elems = match val {
+                    VmVal::Tuple(v) => v,
+                    other => vec![other],
+                };
+                for (i, target) in targets.iter().enumerate() {
+                    if matches!(target, Expr::Ident(n, _) if n == "_") {
+                        continue;
+                    }
+                    let v = elems.get(i).cloned().unwrap_or(VmVal::Void);
+                    self.assign_lvalue(target, v, vars)?;
+                }
+                Ok(FlowSignal::None)
+            }
             Stmt::DeferAdj { .. } => Ok(FlowSignal::None),
+            Stmt::DeferCall { call, .. } => {
+                if let Some(frame_defers) = self.defer_stack.last_mut() {
+                    frame_defers.push(call.clone());
+                }
+                Ok(FlowSignal::None)
+            }
+            Stmt::Switch {
+                tag,
+                cases,
+                default_block,
+                ..
+            } => {
+                let tag_val = match tag {
+                    Some(t) => Some(self.eval_expr(t, vars)?),
+                    None => None,
+                };
+                let mut matched = false;
+                for c in cases {
+                    let mut hit = false;
+                    for vexpr in &c.values {
+                        let cv = self.eval_expr(vexpr, vars)?;
+                        if let Some(ref tv) = tag_val {
+                            if *tv == cv {
+                                hit = true;
+                                break;
+                            }
+                        } else if cv.as_bool() {
+                            hit = true;
+                            break;
+                        }
+                    }
+                    if hit {
+                        matched = true;
+                        let blk = Block {
+                            stmts: c.body.clone(),
+                            span: c.span,
+                        };
+                        let sig = self.exec_block(&blk, vars)?;
+                        if matches!(sig, FlowSignal::Break) {
+                            return Ok(FlowSignal::None);
+                        }
+                        if !matches!(sig, FlowSignal::None) {
+                            return Ok(sig);
+                        }
+                        break;
+                    }
+                }
+                if !matched {
+                    if let Some(def) = default_block {
+                        let blk = Block {
+                            stmts: def.clone(),
+                            span: qgo_span::Span::dummy(),
+                        };
+                        let sig = self.exec_block(&blk, vars)?;
+                        if matches!(sig, FlowSignal::Break) {
+                            return Ok(FlowSignal::None);
+                        }
+                        if !matches!(sig, FlowSignal::None) {
+                            return Ok(sig);
+                        }
+                    }
+                }
+                Ok(FlowSignal::None)
+            }
+            Stmt::ForRange {
+                key,
+                val,
+                iter,
+                body,
+                ..
+            } => {
+                let iter_val = self.eval_expr(iter, vars)?;
+                let pairs: Vec<(VmVal, VmVal)> = match iter_val {
+                    VmVal::Slice(items, _) => items
+                        .into_iter()
+                        .enumerate()
+                        .map(|(i, v)| (VmVal::Int(i as i64), v))
+                        .collect(),
+                    VmVal::Map(entries) => {
+                        let mut kvs: Vec<_> = entries.into_iter().collect();
+                        kvs.sort_by(|(a, _), (b, _)| a.cmp(b));
+                        kvs.into_iter()
+                            .map(|(k, v)| (VmVal::Str(k), v))
+                            .collect()
+                    }
+                    VmVal::Str(s) => s
+                        .chars()
+                        .enumerate()
+                        .map(|(i, ch)| (VmVal::Int(i as i64), VmVal::Int(ch as i64)))
+                        .collect(),
+                    VmVal::QReg { reg, offset, width } => (0..width)
+                        .map(|i| {
+                            (
+                                VmVal::Int(i as i64),
+                                VmVal::QReg {
+                                    reg: reg.clone(),
+                                    offset: offset + i,
+                                    width: 1,
+                                },
+                            )
+                        })
+                        .collect(),
+                    _ => Vec::new(),
+                };
+                for (k, v) in pairs {
+                    if key != "_" {
+                        vars.insert(key.clone(), k);
+                    }
+                    if let Some(vname) = val {
+                        if vname != "_" {
+                            vars.insert(vname.clone(), v);
+                        }
+                    }
+                    let sig = self.exec_block(body, vars)?;
+                    match sig {
+                        FlowSignal::None | FlowSignal::Continue => {}
+                        FlowSignal::Break => break,
+                        FlowSignal::Return(rv) => return Ok(FlowSignal::Return(rv)),
+                    }
+                }
+                Ok(FlowSignal::None)
+            }
             Stmt::QuantumMod { kind, body, .. } => {
                 self.recording_stack.push(Vec::new());
                 let res = self.exec_stmt(body, vars);
@@ -547,14 +740,39 @@ impl QGoVM {
                     ModKind::Adj => invert_stmts(&recorded),
                     ModKind::Ctrl(ctrl_exprs) => {
                         let mut ctrls = Vec::new();
+                        let mut neg_wires = Vec::new();
                         for ce in ctrl_exprs {
-                            let cv = self.eval_expr(ce, vars)?;
-                            ctrls.extend(cv.wires());
+                            if let Expr::Unary { op: UnOp::Not, expr: inner_c, .. } = ce {
+                                let cv = self.eval_expr(inner_c, vars)?;
+                                let ws = cv.wires();
+                                neg_wires.extend(ws.clone());
+                                ctrls.extend(ws);
+                            } else {
+                                let cv = self.eval_expr(ce, vars)?;
+                                ctrls.extend(cv.wires());
+                            }
                         }
-                        recorded
+                        let controlled: Vec<MirStmt> = recorded
                             .into_iter()
                             .map(|s| apply_controls_to_stmt(s, &ctrls))
-                            .collect()
+                            .collect();
+                        if neg_wires.is_empty() {
+                            controlled
+                        } else {
+                            let flip_x: Vec<MirStmt> = neg_wires
+                                .into_iter()
+                                .map(|w| MirStmt::Gate {
+                                    kind: MirGateKind::X,
+                                    controls: vec![],
+                                    targets: vec![w],
+                                })
+                                .collect();
+                            vec![MirStmt::Conjugate {
+                                compute: flip_x,
+                                action: controlled,
+                                target: None,
+                            }]
+                        }
                     }
                 };
                 self.emit_or_exec_mir(transformed);
@@ -650,15 +868,22 @@ impl QGoVM {
                 self.assign_lvalue(base, base_val, vars)
             }
             Expr::Index { base, index, .. } => {
-                let idx = self.eval_expr(index, vars)?.as_int().max(0) as usize;
+                let idx_val = self.eval_expr(index, vars)?;
                 let mut base_val = self.eval_expr(base, vars)?;
-                if let VmVal::Slice(ref mut elems, handle_opt) = base_val {
-                    if idx < elems.len() {
-                        if let Some(h) = handle_opt {
-                            self.gc.set_slice_elem(h, idx, new_val.gc_handle());
+                match base_val {
+                    VmVal::Slice(ref mut elems, handle_opt) => {
+                        let idx = idx_val.as_int().max(0) as usize;
+                        if idx < elems.len() {
+                            if let Some(h) = handle_opt {
+                                self.gc.set_slice_elem(h, idx, new_val.gc_handle());
+                            }
+                            elems[idx] = new_val;
                         }
-                        elems[idx] = new_val;
                     }
+                    VmVal::Map(ref mut entries) => {
+                        entries.insert(idx_val.as_str(), new_val);
+                    }
+                    _ => {}
                 }
                 self.assign_lvalue(base, base_val, vars)
             }
@@ -855,6 +1080,28 @@ impl QGoVM {
             Expr::FloatLit(s, _) => Ok(VmVal::Float(s.parse::<f64>().unwrap_or(0.0))),
             Expr::BoolLit(b, _) => Ok(VmVal::Bool(*b)),
             Expr::StringLit(s, _) => Ok(VmVal::Str(s.clone())),
+            Expr::NilLit(_) => Ok(VmVal::Void),
+            Expr::MapLit { entries, .. } => {
+                let mut m = HashMap::new();
+                for (k, v) in entries {
+                    let kv = self.eval_expr(k, vars)?.as_str();
+                    let vv = self.eval_expr(v, vars)?;
+                    m.insert(kv, vv);
+                }
+                Ok(VmVal::Map(m))
+            }
+            Expr::TupleLit { elems, .. } => {
+                let mut out = Vec::with_capacity(elems.len());
+                for e in elems {
+                    out.push(self.eval_expr(e, vars)?);
+                }
+                Ok(VmVal::Tuple(out))
+            }
+            Expr::FuncLit { params, body, .. } => Ok(VmVal::Closure {
+                params: params.iter().map(|p| p.name.clone()).collect(),
+                body: body.clone(),
+                env: vars.clone(),
+            }),
             Expr::StructLit { name, fields, .. } => {
                 let mut map = HashMap::new();
                 if let Some(decl_fields) = self.structs.get(name).cloned() {
@@ -913,18 +1160,28 @@ impl QGoVM {
             }
             Expr::Index { base, index, .. } => {
                 let bval = self.eval_expr(base, vars)?;
-                let idx = self.eval_expr(index, vars)?.as_int().max(0) as usize;
+                let idx_val = self.eval_expr(index, vars)?;
                 match bval {
-                    VmVal::Slice(items, _) => Ok(items.get(idx).cloned().unwrap_or(VmVal::Void)),
+                    VmVal::Map(entries) => {
+                        Ok(entries.get(&idx_val.as_str()).cloned().unwrap_or(VmVal::Void))
+                    }
+                    VmVal::Slice(items, _) => {
+                        let idx = idx_val.as_int().max(0) as usize;
+                        Ok(items.get(idx).cloned().unwrap_or(VmVal::Void))
+                    }
                     VmVal::Str(s) => {
+                        let idx = idx_val.as_int().max(0) as usize;
                         let b = s.as_bytes().get(idx).copied().unwrap_or(0);
                         Ok(VmVal::Int(b as i64))
                     }
-                    VmVal::QReg { reg, offset, .. } => Ok(VmVal::QReg {
-                        reg,
-                        offset: offset + idx,
-                        width: 1,
-                    }),
+                    VmVal::QReg { reg, offset, .. } => {
+                        let idx = idx_val.as_int().max(0) as usize;
+                        Ok(VmVal::QReg {
+                            reg,
+                            offset: offset + idx,
+                            width: 1,
+                        })
+                    }
                     _ => Ok(VmVal::Void),
                 }
             }
@@ -987,6 +1244,7 @@ impl QGoVM {
                         other => Ok(VmVal::Int(-other.as_int())),
                     },
                     UnOp::Not => Ok(VmVal::Bool(!v.as_bool())),
+                    UnOp::BitNot => Ok(VmVal::Int(!v.as_int())),
                 }
             }
             Expr::Binary { op, lhs, rhs, .. } => {
@@ -1020,6 +1278,24 @@ impl QGoVM {
                     }
                     (VmVal::Str(s1), VmVal::Str(s2), BinOp::NotEq) => {
                         return Ok(VmVal::Bool(s1 != s2));
+                    }
+                    (VmVal::Complex(ar, ai), VmVal::Complex(br, bi), _) => {
+                        return Ok(match op {
+                            BinOp::Add => VmVal::Complex(ar + br, ai + bi),
+                            BinOp::Sub => VmVal::Complex(ar - br, ai - bi),
+                            BinOp::Mul => VmVal::Complex(ar * br - ai * bi, ar * bi + ai * br),
+                            BinOp::Div => {
+                                let d = br * br + bi * bi;
+                                if d > 1e-18 {
+                                    VmVal::Complex((ar * br + ai * bi) / d, (ai * br - ar * bi) / d)
+                                } else {
+                                    VmVal::Complex(0.0, 0.0)
+                                }
+                            }
+                            BinOp::Eq => VmVal::Bool((ar - br).abs() < 1e-12 && (ai - bi).abs() < 1e-12),
+                            BinOp::NotEq => VmVal::Bool((ar - br).abs() >= 1e-12 || (ai - bi).abs() >= 1e-12),
+                            _ => VmVal::Complex(0.0, 0.0),
+                        });
                     }
                     (VmVal::Float(_), _, _) | (_, VmVal::Float(_), _) => {
                         let lf = l.as_float();
@@ -1073,25 +1349,106 @@ impl QGoVM {
                     ModKind::Adj => invert_stmts(&recorded),
                     ModKind::Ctrl(ctrl_exprs) => {
                         let mut ctrls = Vec::new();
+                        let mut neg_wires = Vec::new();
                         for ce in ctrl_exprs {
-                            let cv = self.eval_expr(ce, vars)?;
-                            ctrls.extend(cv.wires());
+                            if let Expr::Unary { op: UnOp::Not, expr: inner_c, .. } = ce {
+                                let cv = self.eval_expr(inner_c, vars)?;
+                                let ws = cv.wires();
+                                neg_wires.extend(ws.clone());
+                                ctrls.extend(ws);
+                            } else {
+                                let cv = self.eval_expr(ce, vars)?;
+                                ctrls.extend(cv.wires());
+                            }
                         }
-                        recorded
+                        let controlled: Vec<MirStmt> = recorded
                             .into_iter()
                             .map(|s| apply_controls_to_stmt(s, &ctrls))
-                            .collect()
+                            .collect();
+                        if neg_wires.is_empty() {
+                            controlled
+                        } else {
+                            let flip_x: Vec<MirStmt> = neg_wires
+                                .into_iter()
+                                .map(|w| MirStmt::Gate {
+                                    kind: MirGateKind::X,
+                                    controls: vec![],
+                                    targets: vec![w],
+                                })
+                                .collect();
+                            vec![MirStmt::Conjugate {
+                                compute: flip_x,
+                                action: controlled,
+                                target: None,
+                            }]
+                        }
                     }
                 };
                 self.emit_or_exec_mir(transformed);
                 Ok(val)
             }
-            Expr::Call { callee, args, .. } => {
+            Expr::Call { callee, args, .. } | Expr::GenericCall { callee, args, .. } => {
+                // Handle `delete(m, key)` mutating map in-place
+                if callee == "delete" && args.len() == 2 {
+                    let key_s = self.eval_expr(&args[1], vars)?.as_str();
+                    if let Expr::Ident(mname, _) = &args[0] {
+                        if let Some(VmVal::Map(m)) = vars.get_mut(mname) {
+                            m.remove(&key_s);
+                        }
+                    }
+                    return Ok(VmVal::Void);
+                }
                 let mut eval_args = Vec::with_capacity(args.len());
                 for a in args {
                     eval_args.push(self.eval_expr(a, vars)?);
                 }
+                // Check if `callee` is a local closure variable
+                if let Some(VmVal::Closure {
+                    params,
+                    body,
+                    mut env,
+                }) = vars.get(callee).cloned()
+                {
+                    for (p, v) in params.iter().zip(eval_args.into_iter()) {
+                        env.insert(p.clone(), v);
+                    }
+                    let sig = self.exec_block(&body, &mut env)?;
+                    return Ok(match sig {
+                        FlowSignal::Return(v) => v,
+                        _ => VmVal::Void,
+                    });
+                }
                 self.eval_call(callee, eval_args, vars)
+            }
+            Expr::MethodCall {
+                receiver,
+                method,
+                args,
+                ..
+            } => {
+                let mut eval_args = Vec::with_capacity(args.len());
+                for a in args {
+                    eval_args.push(self.eval_expr(a, vars)?);
+                }
+                if let Expr::Ident(pkg_or_var, _) = receiver.as_ref() {
+                    if !vars.contains_key(pkg_or_var) {
+                        let qualified = format!("{}__{}", pkg_or_var, method);
+                        if self.funcs.contains_key(&qualified) {
+                            return self.eval_call(&qualified, eval_args, vars);
+                        }
+                        return self.eval_call(method, eval_args, vars);
+                    }
+                }
+                let rval = self.eval_expr(receiver, vars)?;
+                if let VmVal::Struct(sname, _, _) = &rval {
+                    let mangled = format!("{}__{}", sname, method);
+                    if self.funcs.contains_key(&mangled) {
+                        let mut full_args = vec![rval];
+                        full_args.extend(eval_args);
+                        return self.eval_call(&mangled, full_args, vars);
+                    }
+                }
+                self.eval_call(method, eval_args, vars)
             }
         }
     }
@@ -1104,6 +1461,19 @@ impl QGoVM {
                 .map(|v| v.as_int().max(0) as usize)
                 .or_else(|| self.const_uints.get(s).copied())
                 .unwrap_or(1),
+            ConstExpr::BinOp(op, l, r) => {
+                let lv = self.resolve_const_expr(l, vars);
+                let rv = self.resolve_const_expr(r, vars);
+                match op {
+                    BinOp::Add => lv.saturating_add(rv),
+                    BinOp::Sub => lv.saturating_sub(rv),
+                    BinOp::Mul => lv.saturating_mul(rv),
+                    BinOp::Div => if rv != 0 { lv / rv } else { 1 },
+                    BinOp::Shl => lv.wrapping_shl(rv as u32),
+                    BinOp::Shr => lv.wrapping_shr(rv as u32),
+                    _ => lv,
+                }
+            }
         }
     }
 
@@ -1191,9 +1561,26 @@ impl QGoVM {
             let tw = args[1].wires();
             let stmts: Vec<MirStmt> = cw
                 .into_iter()
-                .zip(tw.into_iter())
+                .zip(tw)
                 .map(|(c, t)| MirStmt::Gate {
                     kind: MirGateKind::X,
+                    controls: vec![c],
+                    targets: vec![t],
+                })
+                .collect();
+            self.emit_or_exec_mir(stmts);
+            return Ok(VmVal::Void);
+        }
+
+        // 4b. CZ
+        if callee == "CZ" && args.len() == 2 {
+            let cw = args[0].wires();
+            let tw = args[1].wires();
+            let stmts: Vec<MirStmt> = cw
+                .into_iter()
+                .zip(tw)
+                .map(|(c, t)| MirStmt::Gate {
+                    kind: MirGateKind::Z,
                     controls: vec![c],
                     targets: vec![t],
                 })
@@ -1223,7 +1610,7 @@ impl QGoVM {
             let w1 = args[1].wires();
             let stmts: Vec<MirStmt> = w0
                 .into_iter()
-                .zip(w1.into_iter())
+                .zip(w1)
                 .map(|(a, b)| MirStmt::Gate {
                     kind: MirGateKind::Swap,
                     controls: vec![],
@@ -1266,10 +1653,62 @@ impl QGoVM {
                 let n = match args.first() {
                     Some(VmVal::Str(s)) => s.len() as i64,
                     Some(VmVal::Slice(v, _)) => v.len() as i64,
+                    Some(VmVal::Map(m)) => m.len() as i64,
                     Some(VmVal::QReg { width, .. }) => *width as i64,
                     _ => 0,
                 };
                 return Ok(VmVal::Int(n));
+            }
+            "int" | "int32" | "int64" | "uint" | "uint64" | "byte" | "rune" => {
+                return Ok(VmVal::Int(args.first().map(|v| v.as_int()).unwrap_or(0)));
+            }
+            "float32" | "float64" => {
+                return Ok(VmVal::Float(args.first().map(|v| v.as_float()).unwrap_or(0.0)));
+            }
+            "string" => {
+                return Ok(VmVal::Str(args.first().map(|v| v.as_str()).unwrap_or_default()));
+            }
+            "bool" => {
+                return Ok(VmVal::Bool(args.first().map(|v| v.as_bool()).unwrap_or(false)));
+            }
+            "complex" => {
+                let re = args.first().map(|v| v.as_float()).unwrap_or(0.0);
+                let im = args.get(1).map(|v| v.as_float()).unwrap_or(0.0);
+                return Ok(VmVal::Complex(re, im));
+            }
+            "real" => {
+                let re = match args.first() {
+                    Some(VmVal::Complex(r, _)) => *r,
+                    Some(other) => other.as_float(),
+                    None => 0.0,
+                };
+                return Ok(VmVal::Float(re));
+            }
+            "imag" => {
+                let im = match args.first() {
+                    Some(VmVal::Complex(_, i)) => *i,
+                    _ => 0.0,
+                };
+                return Ok(VmVal::Float(im));
+            }
+            "sin" => return Ok(VmVal::Float(args.first().map(|v| v.as_float().sin()).unwrap_or(0.0))),
+            "cos" => return Ok(VmVal::Float(args.first().map(|v| v.as_float().cos()).unwrap_or(0.0))),
+            "tan" => return Ok(VmVal::Float(args.first().map(|v| v.as_float().tan()).unwrap_or(0.0))),
+            "sqrt" => return Ok(VmVal::Float(args.first().map(|v| v.as_float().sqrt()).unwrap_or(0.0))),
+            "abs" => return Ok(VmVal::Float(args.first().map(|v| v.as_float().abs()).unwrap_or(0.0))),
+            "exp" => return Ok(VmVal::Float(args.first().map(|v| v.as_float().exp()).unwrap_or(1.0))),
+            "log" => return Ok(VmVal::Float(args.first().map(|v| v.as_float().ln()).unwrap_or(0.0))),
+            "floor" => return Ok(VmVal::Float(args.first().map(|v| v.as_float().floor()).unwrap_or(0.0))),
+            "ceil" => return Ok(VmVal::Float(args.first().map(|v| v.as_float().ceil()).unwrap_or(0.0))),
+            "pow" => {
+                let a = args.first().map(|v| v.as_float()).unwrap_or(0.0);
+                let b = args.get(1).map(|v| v.as_float()).unwrap_or(1.0);
+                return Ok(VmVal::Float(a.powf(b)));
+            }
+            "atan2" => {
+                let y = args.first().map(|v| v.as_float()).unwrap_or(0.0);
+                let x = args.get(1).map(|v| v.as_float()).unwrap_or(1.0);
+                return Ok(VmVal::Float(y.atan2(x)));
             }
             "append" => {
                 if let Some(VmVal::Slice(mut v, _)) = args.first().cloned() {
@@ -1532,6 +1971,32 @@ fn stmt_touches_ident(stmt: &Stmt, var: &str) -> bool {
             .as_ref()
             .map(|e| expr_touches_ident(e, var))
             .unwrap_or(false),
+        Stmt::MultiDecl { names, init, .. } => {
+            names.iter().any(|n| n == var) || expr_touches_ident(init, var)
+        }
+        Stmt::MultiAssign { targets, value, .. } => {
+            targets.iter().any(|t| expr_touches_ident(t, var)) || expr_touches_ident(value, var)
+        }
+        Stmt::DeferCall { call, .. } => expr_touches_ident(call, var),
+        Stmt::Switch {
+            tag,
+            cases,
+            default_block,
+            ..
+        } => {
+            tag.as_ref().map(|e| expr_touches_ident(e, var)).unwrap_or(false)
+                || cases.iter().any(|c| {
+                    c.values.iter().any(|v| expr_touches_ident(v, var))
+                        || c.body.iter().any(|s| stmt_touches_ident(s, var))
+                })
+                || default_block
+                    .as_ref()
+                    .map(|bs| bs.iter().any(|s| stmt_touches_ident(s, var)))
+                    .unwrap_or(false)
+        }
+        Stmt::ForRange { iter, body, .. } => {
+            expr_touches_ident(iter, var) || body.stmts.iter().any(|s| stmt_touches_ident(s, var))
+        }
         Stmt::Break(_) | Stmt::Continue(_) => false,
         Stmt::Block(b) => b.stmts.iter().any(|s| stmt_touches_ident(s, var)),
         Stmt::Expr { expr, .. } => expr_touches_ident(expr, var),

@@ -46,6 +46,7 @@ impl<'a> RustEmitter<'a> {
                 TopLevelDecl::Func(f) => {
                     func_sigs.insert(f.name.clone(), f);
                 }
+                TopLevelDecl::TypeAlias(_) | TopLevelDecl::Interface(_) => {}
             }
         }
         Self {
@@ -73,12 +74,26 @@ impl<'a> RustEmitter<'a> {
     fn rust_type(&self, ty: &TypeExpr) -> String {
         match ty {
             TypeExpr::Bool => "bool".to_owned(),
-            TypeExpr::Int | TypeExpr::Int64 | TypeExpr::Uint => "i64".to_owned(),
-            TypeExpr::Float64 => "f64".to_owned(),
+            TypeExpr::Int | TypeExpr::Int32 | TypeExpr::Int64 | TypeExpr::Byte | TypeExpr::Rune => "i64".to_owned(),
+            TypeExpr::Uint | TypeExpr::Uint64 => "u64".to_owned(),
+            TypeExpr::Float32 | TypeExpr::Float64 => "f64".to_owned(),
+            TypeExpr::Complex128 => "(f64, f64)".to_owned(),
             TypeExpr::StringTy => "String".to_owned(),
             TypeExpr::Slice(inner) | TypeExpr::Array(_, inner) => {
                 format!("Vec<{}>", self.rust_type(inner))
             }
+            TypeExpr::Map(k, v) => {
+                format!(
+                    "std::collections::HashMap<{}, {}>",
+                    self.rust_type(k),
+                    self.rust_type(v)
+                )
+            }
+            TypeExpr::Tuple(ts) => {
+                let ps: Vec<String> = ts.iter().map(|t| self.rust_type(t)).collect();
+                format!("({})", ps.join(", "))
+            }
+            TypeExpr::Func { .. } => "fn()".to_owned(),
             TypeExpr::Named(s) => s.clone(),
             TypeExpr::Qubit | TypeExpr::QReg(_) | TypeExpr::QInt(_) | TypeExpr::QFixed(_, _) => {
                 "QRegHandle".to_owned()
@@ -89,10 +104,18 @@ impl<'a> RustEmitter<'a> {
     fn default_expr_for_type(&self, ty: &TypeExpr) -> String {
         match ty {
             TypeExpr::Bool => "false".to_owned(),
-            TypeExpr::Int | TypeExpr::Int64 | TypeExpr::Uint => "0i64".to_owned(),
-            TypeExpr::Float64 => "0.0f64".to_owned(),
+            TypeExpr::Int | TypeExpr::Int32 | TypeExpr::Int64 | TypeExpr::Byte | TypeExpr::Rune => "0i64".to_owned(),
+            TypeExpr::Uint | TypeExpr::Uint64 => "0u64".to_owned(),
+            TypeExpr::Float32 | TypeExpr::Float64 => "0.0f64".to_owned(),
+            TypeExpr::Complex128 => "(0.0f64, 0.0f64)".to_owned(),
             TypeExpr::StringTy => "String::new()".to_owned(),
             TypeExpr::Slice(_) => "Vec::new()".to_owned(),
+            TypeExpr::Map(_, _) => "std::collections::HashMap::new()".to_owned(),
+            TypeExpr::Tuple(ts) => {
+                let ps: Vec<String> = ts.iter().map(|t| self.default_expr_for_type(t)).collect();
+                format!("({})", ps.join(", "))
+            }
+            TypeExpr::Func { .. } => "|| {}".to_owned(),
             TypeExpr::Array(c, inner) => {
                 let n = c.resolve_static(&self.consts).unwrap_or(0);
                 format!("vec![{}; {}]", self.default_expr_for_type(inner), n)
@@ -212,14 +235,125 @@ impl QRegHandle {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GcColor { White, Gray, Black }
+
+#[derive(Debug, Clone)]
+pub struct GcArenaObj {
+    pub color: GcColor,
+    pub bytes: usize,
+    pub children: Vec<usize>,
+}
+
+pub struct QgoNativeGc {
+    pub arena: Vec<Option<GcArenaObj>>,
+    pub free_slots: Vec<usize>,
+    pub frame_roots: Vec<Vec<usize>>,
+    pub live_objects: usize,
+    pub live_bytes: usize,
+    pub total_swept: usize,
+}
+
+impl QgoNativeGc {
+    pub fn new() -> Self {
+        Self {
+            arena: Vec::new(),
+            free_slots: Vec::new(),
+            frame_roots: vec![Vec::new()],
+            live_objects: 0,
+            live_bytes: 0,
+            total_swept: 0,
+        }
+    }
+    pub fn alloc(&mut self, bytes: usize) -> usize {
+        let obj = GcArenaObj { color: GcColor::White, bytes: bytes.max(24), children: Vec::new() };
+        let id = if let Some(slot) = self.free_slots.pop() {
+            self.arena[slot] = Some(obj);
+            slot
+        } else {
+            let idx = self.arena.len();
+            self.arena.push(Some(obj));
+            idx
+        };
+        self.live_objects += 1;
+        self.live_bytes += bytes.max(24);
+        if let Some(frame) = self.frame_roots.last_mut() {
+            frame.push(id);
+        }
+        id
+    }
+    pub fn collect(&mut self) -> usize {
+        for slot in &mut self.arena {
+            if let Some(o) = slot { o.color = GcColor::White; }
+        }
+        let mut gray = Vec::new();
+        for frame in &self.frame_roots {
+            for &id in frame {
+                if let Some(Some(o)) = self.arena.get_mut(id) {
+                    if o.color == GcColor::White {
+                        o.color = GcColor::Gray;
+                        gray.push(id);
+                    }
+                }
+            }
+        }
+        while let Some(curr) = gray.pop() {
+            let children = if let Some(Some(o)) = self.arena.get_mut(curr) {
+                o.color = GcColor::Black;
+                o.children.clone()
+            } else {
+                Vec::new()
+            };
+            for c in children {
+                if let Some(Some(co)) = self.arena.get_mut(c) {
+                    if co.color == GcColor::White {
+                        co.color = GcColor::Gray;
+                        gray.push(c);
+                    }
+                }
+            }
+        }
+        let mut swept = 0usize;
+        for idx in 0..self.arena.len() {
+            let dead = matches!(self.arena[idx], Some(GcArenaObj { color: GcColor::White, .. }));
+            if dead {
+                if let Some(o) = self.arena[idx].take() {
+                    swept += 1;
+                    self.live_objects = self.live_objects.saturating_sub(1);
+                    self.live_bytes = self.live_bytes.saturating_sub(o.bytes);
+                    self.free_slots.push(idx);
+                }
+            }
+        }
+        self.total_swept += swept;
+        swept
+    }
+}
+
+pub struct GcFrameGuard;
+impl GcFrameGuard {
+    pub fn enter() -> Self {
+        QGO_NATIVE_GC.with(|gc| gc.borrow_mut().frame_roots.push(Vec::new()));
+        GcFrameGuard
+    }
+}
+impl Drop for GcFrameGuard {
+    fn drop(&mut self) {
+        QGO_NATIVE_GC.with(|gc| {
+            let mut g = gc.borrow_mut();
+            if g.frame_roots.len() > 1 {
+                g.frame_roots.pop();
+            }
+        });
+    }
+}
+
 thread_local! {
     static QSIM_NUM_QUBITS: RefCell<usize> = const { RefCell::new(0) };
     static QSIM_FREE_POOL: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
     static QSIM_RECYCLED_COUNT: RefCell<usize> = const { RefCell::new(0) };
     static QSIM_STATE: RefCell<Vec<(f64, f64)>> = RefCell::new(vec![(1.0, 0.0)]);
-    static QGO_GC_LIVE_OBJECTS: RefCell<usize> = const { RefCell::new(0) };
-    static QGO_GC_TOTAL_SWEPT: RefCell<usize> = const { RefCell::new(0) };
-    static QGO_GC_LIVE_BYTES: RefCell<usize> = const { RefCell::new(0) };
+    static QGO_NATIVE_GC: RefCell<QgoNativeGc> = RefCell::new(QgoNativeGc::new());
 }
 
 pub fn rt_qalloc(width: usize) -> QRegHandle {
@@ -275,35 +409,25 @@ pub fn rt_qpool_peak_qubits() -> i64 {
 }
 
 pub fn rt_gc_track_alloc(bytes: usize) {
-    QGO_GC_LIVE_OBJECTS.with(|lo| *lo.borrow_mut() += 1);
-    QGO_GC_LIVE_BYTES.with(|lb| *lb.borrow_mut() += bytes.max(24));
+    QGO_NATIVE_GC.with(|gc| {
+        gc.borrow_mut().alloc(bytes);
+    });
 }
 
 pub fn rt_gc_collect() -> i64 {
-    let swept = QGO_GC_LIVE_OBJECTS.with(|lo| {
-        let cur = *lo.borrow();
-        let reclaim = cur / 2;
-        *lo.borrow_mut() = cur - reclaim;
-        reclaim
-    });
-    QGO_GC_TOTAL_SWEPT.with(|ts| *ts.borrow_mut() += swept);
-    QGO_GC_LIVE_BYTES.with(|lb| {
-        let cur = *lb.borrow();
-        *lb.borrow_mut() = cur / 2;
-    });
-    swept as i64
+    QGO_NATIVE_GC.with(|gc| gc.borrow_mut().collect() as i64)
 }
 
 pub fn rt_gc_live_objects() -> i64 {
-    QGO_GC_LIVE_OBJECTS.with(|lo| *lo.borrow() as i64)
+    QGO_NATIVE_GC.with(|gc| gc.borrow().live_objects as i64)
 }
 
 pub fn rt_gc_total_swept() -> i64 {
-    QGO_GC_TOTAL_SWEPT.with(|ts| *ts.borrow() as i64)
+    QGO_NATIVE_GC.with(|gc| gc.borrow().total_swept as i64)
 }
 
 pub fn rt_gc_live_bytes() -> i64 {
-    QGO_GC_LIVE_BYTES.with(|lb| *lb.borrow() as i64)
+    QGO_NATIVE_GC.with(|gc| gc.borrow().live_bytes as i64)
 }
 
 pub fn rt_gate_1q(kind: &str, theta: f64, ctrls: &[QRegHandle], target: &QRegHandle) {
@@ -575,6 +699,7 @@ pub fn qgo_assert(cond: bool, msg: &str) {
             ret
         ));
         self.indent += 1;
+        self.writeln("let _gc_frame_guard = GcFrameGuard::enter();");
         self.emit_block(&f.body, &mut var_types, &[]);
         self.indent -= 1;
         self.writeln("}");
@@ -635,6 +760,28 @@ pub fn qgo_assert(cond: bool, msg: &str) {
             Expr::FloatLit(_, _) => TypeExpr::Float64,
             Expr::BoolLit(_, _) => TypeExpr::Bool,
             Expr::StringLit(_, _) => TypeExpr::StringTy,
+            Expr::NilLit(_) => TypeExpr::Int,
+            Expr::MapLit { key_ty, val_ty, .. } => {
+                TypeExpr::Map(Box::new(key_ty.clone()), Box::new(val_ty.clone()))
+            }
+            Expr::TupleLit { elems, .. } => TypeExpr::Tuple(
+                elems.iter().map(|e| self.infer_expr_type(e, var_types)).collect(),
+            ),
+            Expr::FuncLit { params, purity, ret_ty, .. } => TypeExpr::Func {
+                params: params.iter().map(|p| p.ty.clone()).collect(),
+                purity: *purity,
+                ret_ty: ret_ty.clone().map(Box::new),
+            },
+            Expr::GenericCall { callee, .. } => self
+                .func_sigs
+                .get(callee)
+                .and_then(|f| f.ret_ty.clone())
+                .unwrap_or(TypeExpr::Int),
+            Expr::MethodCall { method, .. } => self
+                .func_sigs
+                .get(method)
+                .and_then(|f| f.ret_ty.clone())
+                .unwrap_or(TypeExpr::Int),
             Expr::StructLit { name, .. } => TypeExpr::Named(name.clone()),
             Expr::SliceLit { elem_ty, .. } => TypeExpr::Slice(Box::new(elem_ty.clone())),
             Expr::QAlloc {
@@ -669,7 +816,7 @@ pub fn qgo_assert(cond: bool, msg: &str) {
             }
             Expr::Unary { op, expr: inner, .. } => match op {
                 UnOp::Not => TypeExpr::Bool,
-                UnOp::Neg => self.infer_expr_type(inner, var_types),
+                UnOp::Neg | UnOp::BitNot => self.infer_expr_type(inner, var_types),
             },
             Expr::Binary { op, lhs, rhs, .. } => match op {
                 BinOp::Eq
@@ -740,7 +887,92 @@ pub fn qgo_assert(cond: bool, msg: &str) {
                 let rhs = self.emit_expr(value, var_types, ctrls, false);
                 self.writeln(&format!("{} = {};", lhs, rhs));
             }
+            Stmt::MultiDecl { names, init, .. } => {
+                let rhs = self.emit_expr(init, var_types, ctrls, false);
+                let pats: Vec<String> = names.iter().map(|n| if n == "_" { "_".to_owned() } else { format!("mut {}", n) }).collect();
+                self.writeln(&format!("let ({}) = {};", pats.join(", "), rhs));
+            }
+            Stmt::MultiAssign { targets, value, .. } => {
+                let rhs = self.emit_expr(value, var_types, ctrls, false);
+                let lhs: Vec<String> = targets.iter().map(|t| self.emit_lvalue(t, var_types)).collect();
+                self.writeln(&format!("({}) = {};", lhs.join(", "), rhs));
+            }
             Stmt::DeferAdj { .. } => {}
+            Stmt::DeferCall { call, .. } => {
+                let s = self.emit_expr(call, var_types, ctrls, false);
+                self.writeln(&format!("/* defer */ {};", s));
+            }
+            Stmt::Switch {
+                tag,
+                cases,
+                default_block,
+                ..
+            } => {
+                let tag_s = tag.as_ref().map(|t| self.emit_expr(t, var_types, ctrls, false));
+                let mut first = true;
+                for c in cases {
+                    let conds: Vec<String> = c
+                        .values
+                        .iter()
+                        .map(|v| {
+                            let vs = self.emit_expr(v, var_types, ctrls, false);
+                            if let Some(ref ts) = tag_s {
+                                format!("({}) == ({})", ts, vs)
+                            } else {
+                                vs
+                            }
+                        })
+                        .collect();
+                    let kw = if first { "if" } else { "} else if" };
+                    first = false;
+                    self.writeln(&format!("{} {} {{", kw, conds.join(" || ")));
+                    self.indent += 1;
+                    let mut cv = var_types.clone();
+                    for s in &c.body {
+                        self.emit_stmt(s, &mut cv, ctrls);
+                    }
+                    self.indent -= 1;
+                }
+                if let Some(def) = default_block {
+                    if !first {
+                        self.writeln("} else {");
+                    } else {
+                        self.writeln("{");
+                    }
+                    self.indent += 1;
+                    let mut dv = var_types.clone();
+                    for s in def {
+                        self.emit_stmt(s, &mut dv, ctrls);
+                    }
+                    self.indent -= 1;
+                }
+                if !first || default_block.is_some() {
+                    self.writeln("}");
+                }
+            }
+            Stmt::ForRange {
+                key,
+                val,
+                iter,
+                body,
+                ..
+            } => {
+                let iter_s = self.emit_expr(iter, var_types, ctrls, false);
+                let vpat = val.as_deref().unwrap_or("_");
+                self.writeln(&format!(
+                    "for ({}, {}) in ({}).iter().cloned().enumerate() {{",
+                    key, vpat, iter_s
+                ));
+                self.indent += 1;
+                let mut lv = var_types.clone();
+                if key != "_" {
+                    self.writeln(&format!("let {} = {} as i64;", key, key));
+                    lv.insert(key.clone(), TypeExpr::Int);
+                }
+                self.emit_block(body, &mut lv, ctrls);
+                self.indent -= 1;
+                self.writeln("}");
+            }
             Stmt::QuantumMod { kind, body, .. } => match kind {
                 ModKind::Adj => {
                     self.emit_adj_stmt(body, var_types, ctrls);
@@ -931,6 +1163,43 @@ pub fn qgo_assert(cond: bool, msg: &str) {
             }
             Expr::BoolLit(b, _) => format!("{}", b),
             Expr::StringLit(s, _) => format!("{:?}.to_string()", s),
+            Expr::NilLit(_) => "0i64".to_owned(),
+            Expr::MapLit { entries, .. } => {
+                let mut parts = Vec::new();
+                for (k, v) in entries {
+                    parts.push(format!(
+                        "m.insert({}, {});",
+                        self.emit_expr(k, var_types, ctrls, false),
+                        self.emit_expr(v, var_types, ctrls, false)
+                    ));
+                }
+                format!("{{ let mut m = std::collections::HashMap::new(); {} m }}", parts.join(" "))
+            }
+            Expr::TupleLit { elems, .. } => {
+                let ps: Vec<String> = elems
+                    .iter()
+                    .map(|e| self.emit_expr(e, var_types, ctrls, false))
+                    .collect();
+                format!("({})", ps.join(", "))
+            }
+            Expr::FuncLit { params, .. } => {
+                let ps: Vec<String> = params.iter().map(|p| format!("{}: {}", p.name, self.rust_type(&p.ty))).collect();
+                format!("|{}| {{ Default::default() }}", ps.join(", "))
+            }
+            Expr::GenericCall { callee, args, .. } => {
+                let a: Vec<String> = args
+                    .iter()
+                    .map(|e| self.emit_expr(e, var_types, ctrls, false))
+                    .collect();
+                format!("qgo_fn_{}({})", callee, a.join(", "))
+            }
+            Expr::MethodCall { method, args, .. } => {
+                let a: Vec<String> = args
+                    .iter()
+                    .map(|e| self.emit_expr(e, var_types, ctrls, false))
+                    .collect();
+                format!("qgo_fn_{}({})", method, a.join(", "))
+            }
             Expr::StructLit { name, fields, .. } => {
                 let mut map: HashMap<String, String> = HashMap::new();
                 if let Some(decl_fields) = self.struct_fields.get(name) {
@@ -989,6 +1258,7 @@ pub fn qgo_assert(cond: bool, msg: &str) {
                     let n = match c {
                         ConstExpr::Int(v) => v.to_string(),
                         ConstExpr::Ident(id) => format!("({} as usize)", id),
+                        other => other.resolve_static(&self.consts).unwrap_or(1).to_string(),
                     };
                     format!("rt_qalloc({})", n)
                 } else {
@@ -1057,6 +1327,7 @@ pub fn qgo_assert(cond: bool, msg: &str) {
                 match op {
                     UnOp::Neg => format!("(-({}))", in_str),
                     UnOp::Not => format!("(!({}))", in_str),
+                    UnOp::BitNot => format!("(!({}))", in_str),
                 }
             }
             Expr::Binary { op, lhs, rhs, .. } => {
@@ -1162,6 +1433,15 @@ pub fn qgo_assert(cond: bool, msg: &str) {
                 all_ctrls.push(eval_args[0].clone());
                 return format!(
                     "rt_gate_1q(\"X\", 0.0, &[{}], &{})",
+                    all_ctrls.join(", "),
+                    eval_args[1]
+                );
+            }
+            "CZ" if eval_args.len() == 2 => {
+                let mut all_ctrls = ctrls.to_vec();
+                all_ctrls.push(eval_args[0].clone());
+                return format!(
+                    "rt_gate_1q(\"Z\", 0.0, &[{}], &{})",
                     all_ctrls.join(", "),
                     eval_args[1]
                 );
@@ -1346,6 +1626,32 @@ fn stmt_touches_var(stmt: &Stmt, var: &str) -> bool {
             .as_ref()
             .map(|e| expr_touches_var(e, var))
             .unwrap_or(false),
+        Stmt::MultiDecl { names, init, .. } => {
+            names.iter().any(|n| n == var) || expr_touches_var(init, var)
+        }
+        Stmt::MultiAssign { targets, value, .. } => {
+            targets.iter().any(|t| expr_touches_var(t, var)) || expr_touches_var(value, var)
+        }
+        Stmt::DeferCall { call, .. } => expr_touches_var(call, var),
+        Stmt::Switch {
+            tag,
+            cases,
+            default_block,
+            ..
+        } => {
+            tag.as_ref().map(|e| expr_touches_var(e, var)).unwrap_or(false)
+                || cases.iter().any(|c| {
+                    c.values.iter().any(|v| expr_touches_var(v, var))
+                        || c.body.iter().any(|s| stmt_touches_var(s, var))
+                })
+                || default_block
+                    .as_ref()
+                    .map(|bs| bs.iter().any(|s| stmt_touches_var(s, var)))
+                    .unwrap_or(false)
+        }
+        Stmt::ForRange { iter, body, .. } => {
+            expr_touches_var(iter, var) || body.stmts.iter().any(|s| stmt_touches_var(s, var))
+        }
         Stmt::Break(_) | Stmt::Continue(_) => false,
         Stmt::Block(b) => b.stmts.iter().any(|s| stmt_touches_var(s, var)),
         Stmt::Expr { expr, .. } => expr_touches_var(expr, var),

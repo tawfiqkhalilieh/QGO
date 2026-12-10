@@ -1,0 +1,25 @@
+package grover
+
+// Generic N-qubit Grover diffusion operator (inversion about the mean).
+func Diffuser[const N int](reg qreg[N]) unitary {
+    for i := 0; i < N; i++ {
+        H(reg[i])
+        X(reg[i])
+    }
+    ctrl(reg[0:N - 1]) Z(reg[N - 1])
+    for i := 0; i < N; i++ {
+        X(reg[i])
+        H(reg[i])
+    }
+}
+
+// Generic N-qubit Grover amplitude amplification with a higher-order unitary oracle.
+func GroverSearch[const N int](reg qreg[N], oracle func(qreg[N]) unitary, iters int) unitary {
+    for i := 0; i < N; i++ {
+        H(reg[i])
+    }
+    for k := 0; k < iters; k++ {
+        oracle(reg)
+        Diffuser[N](reg)
+    }
+}

@@ -1,22 +1,32 @@
 //! `qgo_driver`: End-to-end compilation pipeline and CLI commands (`build`, `run`, `test`, `estimate`, `fmt`, `lsp`).
 
-use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
 use std::process::Command;
-use qgo_codegen_qasm::emit_qasm3;
-use qgo_codegen_qir::{emit_hugr_json, emit_qir_llvm, emit_rust_aot};
+use qgo_codegen_qasm::{emit_qasm2, emit_qasm3};
+use qgo_codegen_qir::{emit_hugr_json, emit_qir_llvm, emit_qir_llvm_with_profile, emit_rust_aot, QirProfile};
 use qgo_hir::{check_module, HirModule};
 use qgo_mir::{lower_to_mir, MirModule};
 use qgo_opt::{estimate_resources, optimize_module, ResourceReport, SynthMode};
-use qgo_sim::{render_trace_gif, trace_func_memory, QGoVM, StabilizerSim, StatevectorSim};
+pub mod provider;
+
+pub use provider::{JobResult, JobSpec, LocalSimProvider, OpenQasmExportProvider, QirExportProvider, QpuProvider};
+pub use qgo_opt::{estimate_surface_code, SurfaceCodeEstimate};
+pub use qgo_pkg::{resolve_package_imports, BuildFingerprint, DepSpec, PackageManifest};
+use qgo_sim::{
+    format_debug_trace, render_circuit_svg, render_trace_gif, trace_func_memory, QGoVM,
+    StabilizerSim, StatevectorSim,
+};
 use qgo_span::{Diagnostic, SourceMap};
 use qgo_syntax::{format_source, parse_source, SourceFile, TopLevelDecl};
+pub use qgo_transpile::{transpile_circuit, DeviceTarget, NativeBasis, TranspileResult};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TargetBackend {
     OpenQasm3,
+    OpenQasm2,
     Qir,
+    QirBase,
     Hugr,
     Rust,
 }
@@ -29,53 +39,6 @@ pub struct CompileOutput {
     pub resources: ResourceReport,
 }
 
-/// Resolves `import "..."` declarations relative to `filename` or the workspace root.
-fn resolve_imports(
-    filename: &str,
-    ast: &mut SourceFile,
-    sm: &mut SourceMap,
-    diags: &mut Vec<Diagnostic>,
-) {
-    let base_dir = Path::new(filename)
-        .parent()
-        .unwrap_or_else(|| Path::new("."));
-    let mut visited: HashSet<String> = HashSet::new();
-    visited.insert(filename.to_owned());
-
-    let imports = ast.imports.clone();
-    let mut imported_items: Vec<TopLevelDecl> = Vec::new();
-
-    for imp in imports {
-        let raw = imp.as_str();
-        let candidates = if raw.ends_with(".qg") {
-            vec![base_dir.join(raw), Path::new(".").join(raw)]
-        } else {
-            vec![
-                base_dir.join(format!("{}.qg", raw)),
-                Path::new(".").join(format!("{}.qg", raw)),
-                Path::new("std").join(format!("{}.qg", raw)),
-            ]
-        };
-
-        if let Some(found) = candidates.into_iter().find(|p| p.exists()) {
-            let key = found.to_string_lossy().to_string();
-            if visited.insert(key.clone()) {
-                if let Ok(imp_src) = fs::read_to_string(&found) {
-                    let fid = sm.add_file(key, imp_src.clone());
-                    let (imp_ast, imp_diags) = parse_source(fid, &imp_src);
-                    diags.extend(imp_diags);
-                    imported_items.extend(imp_ast.items);
-                }
-            }
-        }
-    }
-
-    if !imported_items.is_empty() {
-        imported_items.extend(ast.items.drain(..));
-        ast.items = imported_items;
-    }
-}
-
 /// Compiles a `.qg` source file through Stages 0–6 into the requested target backend.
 pub fn compile_str(
     filename: &str,
@@ -86,7 +49,7 @@ pub fn compile_str(
     let mut sm = SourceMap::new();
     let fid = sm.add_file(filename, src);
     let (mut ast, mut diags) = parse_source(fid, src);
-    resolve_imports(filename, &mut ast, &mut sm, &mut diags);
+    let _fingerprint = resolve_package_imports(filename, &mut ast, &mut sm, &mut diags);
 
     let (hir, hir_diags) = check_module(&ast);
     diags.extend(hir_diags);
@@ -101,11 +64,14 @@ pub fn compile_str(
 
     let artifact = match target {
         TargetBackend::OpenQasm3 => emit_qasm3(&mir),
+        TargetBackend::OpenQasm2 => emit_qasm2(&mir),
         TargetBackend::Qir => emit_qir_llvm(&mir),
+        TargetBackend::QirBase => emit_qir_llvm_with_profile(&mir, QirProfile::Base),
         TargetBackend::Hugr => emit_hugr_json(&mir),
-        TargetBackend::Rust => emit_rust_aot(&ast),
+        TargetBackend::Rust => emit_rust_aot(&hir.ast),
     };
 
+    let ast = hir.ast.clone();
     Ok(CompileOutput {
         ast,
         hir,
@@ -278,6 +244,166 @@ pub fn visualize_gif(
         .unwrap_or(0);
 
     Ok((func.name.clone(), num_frames, byte_len))
+}
+
+/// Renders an SVG quantum circuit diagram for the selected function in `src`.
+pub fn visualize_svg(
+    filename: &str,
+    src: &str,
+    func_name: Option<&str>,
+    synth_mode: SynthMode,
+) -> Result<(String, String), String> {
+    let out =
+        compile_str(filename, src, TargetBackend::OpenQasm3, synth_mode).map_err(|(sm, diags)| {
+            diags
+                .iter()
+                .map(|d| d.render(&sm))
+                .collect::<Vec<_>>()
+                .join("\n")
+        })?;
+    let func = if let Some(target_name) = func_name {
+        out.mir
+            .funcs
+            .iter()
+            .find(|f| f.name == target_name)
+            .ok_or_else(|| format!("function `{}` not found in `{}`", target_name, filename))?
+    } else {
+        out.mir
+            .funcs
+            .iter()
+            .rev()
+            .find(|f| !f.name.starts_with("Test"))
+            .or_else(|| out.mir.funcs.last())
+            .ok_or_else(|| format!("no functions found in `{}`", filename))?
+    };
+    Ok((func.name.clone(), render_circuit_svg(func)))
+}
+
+/// Runs the step-by-step quantum debugger on a function, returning Bloch/purity/ancilla trace text.
+pub fn debug_trace_str(
+    filename: &str,
+    src: &str,
+    func_name: Option<&str>,
+    synth_mode: SynthMode,
+) -> Result<String, String> {
+    let out =
+        compile_str(filename, src, TargetBackend::OpenQasm3, synth_mode).map_err(|(sm, diags)| {
+            diags
+                .iter()
+                .map(|d| d.render(&sm))
+                .collect::<Vec<_>>()
+                .join("\n")
+        })?;
+    let func = if let Some(target_name) = func_name {
+        out.mir
+            .funcs
+            .iter()
+            .find(|f| f.name == target_name)
+            .ok_or_else(|| format!("function `{}` not found in `{}`", target_name, filename))?
+    } else {
+        out.mir
+            .funcs
+            .iter()
+            .rev()
+            .find(|f| !f.name.starts_with("Test"))
+            .or_else(|| out.mir.funcs.last())
+            .ok_or_else(|| format!("no functions found in `{}`", filename))?
+    };
+    Ok(format_debug_trace(func))
+}
+
+/// Generates Markdown documentation for all exported declarations in a QGo source file (`qgo doc`).
+pub fn generate_docs(filename: &str, src: &str) -> Result<String, String> {
+    let mut sm = SourceMap::new();
+    let fid = sm.add_file(filename, src);
+    let (ast, diags) = parse_source(fid, src);
+    if !diags.is_empty() {
+        return Err(diags
+            .iter()
+            .map(|d| d.render(&sm))
+            .collect::<Vec<_>>()
+            .join("\n"));
+    }
+    let mut doc = format!("# Package `{}`\n\n", ast.package);
+    for item in &ast.items {
+        match item {
+            TopLevelDecl::Const(c) => {
+                doc.push_str(&format!("- `const {}`\n", c.name));
+            }
+            TopLevelDecl::TypeAlias(t) => {
+                doc.push_str(&format!("- `type {} = {}`\n", t.name, t.target));
+            }
+            TopLevelDecl::Struct(s) => {
+                let fields: Vec<String> = s
+                    .fields
+                    .iter()
+                    .map(|f| format!("{} {}", f.name, f.ty))
+                    .collect();
+                doc.push_str(&format!(
+                    "## `type {} struct`\n\nFields: `{}`\n\n",
+                    s.name,
+                    fields.join(", ")
+                ));
+            }
+            TopLevelDecl::Interface(i) => {
+                doc.push_str(&format!("## `type {} interface`\n\n", i.name));
+            }
+            TopLevelDecl::Func(f) => {
+                let tparams = if f.type_params.is_empty() {
+                    String::new()
+                } else {
+                    let ps: Vec<String> = f
+                        .type_params
+                        .iter()
+                        .map(|tp| {
+                            if tp.is_const {
+                                format!("const {} int", tp.name)
+                            } else {
+                                tp.name.clone()
+                            }
+                        })
+                        .collect();
+                    format!("[{}]", ps.join(", "))
+                };
+                let params: Vec<String> = f
+                    .params
+                    .iter()
+                    .map(|p| format!("{} {}", p.name, p.ty))
+                    .collect();
+                let ret = f
+                    .ret_ty
+                    .as_ref()
+                    .map(|r| format!(" {}", r))
+                    .unwrap_or_default();
+                doc.push_str(&format!(
+                    "## `func {}{}({}) {}{}`\n\nPurity: `{}`\n\n",
+                    f.name,
+                    tparams,
+                    params.join(", "),
+                    f.purity,
+                    ret,
+                    f.purity
+                ));
+            }
+        }
+    }
+    Ok(doc)
+}
+
+/// Scaffolds a new QGo project directory with `qgo.toml` and `main.qg` (`qgo init <name>`).
+pub fn init_project(dir: &Path, name: &str) -> Result<(), String> {
+    fs::create_dir_all(dir).map_err(|e| format!("failed to create {:?}: {}", dir, e))?;
+    let toml_path = dir.join("qgo.toml");
+    let main_path = dir.join("main.qg");
+    fs::write(&toml_path, PackageManifest::scaffold_toml(name))
+        .map_err(|e| format!("failed to write {:?}: {}", toml_path, e))?;
+    let starter = format!(
+        "package main\n\n// Bell prepares the maximally entangled state (|00> + |11>) / sqrt(2).\nfunc Bell(a qubit, b qubit) unitary {{\n    H(a)\n    CX(a, b)\n}}\n\nfunc TestBell() {{\n    a := qalloc()\n    b := qalloc()\n    Bell(a, b)\n    m0 := measure(a)\n    m1 := measure(b)\n    if m0 != m1 {{\n        println(\"{}: Bell correlation failed!\")\n    }}\n}}\n",
+        name
+    );
+    fs::write(&main_path, starter)
+        .map_err(|e| format!("failed to write {:?}: {}", main_path, e))?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -641,5 +767,339 @@ func GroverIteration(reg qreg[3]) unitary {
             "Native memory_gc binary failed:\n{}",
             String::from_utf8_lossy(&run_out.stderr)
         );
+    }
+
+    #[test]
+    fn test_phase2_generics_oracles_negative_ctrl_and_classical_features() {
+        let src = r#"package phase2
+
+// Type alias and Go-style struct method
+type Angle = float64
+
+type Counter struct {
+    val int
+}
+
+func (c Counter) Add(delta int) -> int {
+    return c.val + delta
+}
+
+// Const-generic width-polymorphic QFT!
+func GenericQFT[const N int](reg qreg[N]) unitary {
+    for i := 0; i < N; i++ {
+        H(reg[i])
+        for j := i + 1; j < N; j++ {
+            CP(3.141592653589793 / float64(1 << (j - i)), reg[j], reg[i])
+        }
+    }
+    for i := 0; i < N / 2; i++ {
+        Swap(reg[i], reg[N - 1 - i])
+    }
+}
+
+// Higher-order generic quantum oracle driver with `defer adj`!
+func MarkAllOnes3(x qreg[3], anc qubit) qfree {
+    ctrl(x[0], x[1], x[2]) X(anc)
+}
+
+func PhaseKickback[const N int](reg qreg[N], oracle func(qreg[N], qubit) qfree) unitary {
+    anc := qalloc()
+    oracle(reg, anc)
+    defer adj oracle(reg, anc) -> anc
+    Z(anc)
+}
+
+// Negative control `ctrl(!c)` flips target iff `c == |0>`
+func FlipIfZero(c qubit, target qubit) qfree {
+    ctrl(!c) X(target)
+}
+
+// Multi-return, switch, for-range, map, complex128, closures
+func DivMod(a, b int) (int, int) {
+    return a / b, a % b
+}
+
+func TestPhase2Complete() {
+    // 1. Const-generic QFT round-trip for N = 3 (explicit) and N = 4 (inferred!)
+    r3 := qalloc[3]()
+    X(r3[0])
+    X(r3[2])
+    GenericQFT[3](r3)
+    adj GenericQFT[3](r3)
+    assert_eq(peek_uint(r3), 5)
+
+    r4 := qalloc[4]()
+    X(r4[1])
+    GenericQFT(r4)
+    adj GenericQFT(r4)
+    assert_eq(peek_uint(r4), 2)
+
+    // 2. Higher-order oracle specialization
+    g := qalloc[3]()
+    H(g[:])
+    PhaseKickback[3](g, MarkAllOnes3)
+    assert(prob_basis(g, 7) > 0.12)
+
+    // 3. Negative control `ctrl(!c)`
+    c0 := qalloc()
+    t0 := qalloc()
+    FlipIfZero(c0, t0)
+    assert_eq(measure(t0), 1)
+    c1 := qalloc()
+    t1 := qalloc()
+    X(c1)
+    FlipIfZero(c1, t1)
+    assert_eq(measure(t1), 0)
+
+    // 4. Multi-return, switch, map, for-range, methods, complex128, closures
+    q, rem := DivMod(17, 5)
+    assert_eq(q, 3)
+    assert_eq(rem, 2)
+
+    cnt := Counter{val: 10}
+    assert_eq(cnt.Add(7), 17)
+
+    label := ""
+    switch q {
+    case 1, 2:
+        label = "small"
+    case 3:
+        label = "three"
+    default:
+        label = "other"
+    }
+    assert_eq(label, "three")
+
+    scores := map[string]int{"alice": 10, "bob": 20}
+    scores["carol"] = 30
+    assert_eq(len(scores), 3)
+    sum := 0
+    for _, v := range scores {
+        sum += v
+    }
+    assert_eq(sum, 60)
+
+    z1 := complex(1.0, 2.0)
+    z2 := complex(3.0, -1.0)
+    z3 := z1 + z2
+    assert(real(z3) > 3.99 && real(z3) < 4.01)
+    assert(imag(z3) > 0.99 && imag(z3) < 1.01)
+
+    double := func(x int) int { return x * 2 }
+    assert_eq(double(21), 42)
+}
+"#;
+        let out = compile_str("phase2.qg", src, TargetBackend::OpenQasm3, SynthMode::Width)
+            .unwrap_or_else(|(sm, diags)| {
+                let rendered: Vec<String> = diags.iter().map(|d| d.render(&sm)).collect();
+                panic!("phase2 failed to compile:\n{}", rendered.join("\n"));
+            });
+        assert!(out.artifact.contains("OPENQASM 3.0;"));
+        let passed = run_tests_vm(&out.ast, SynthMode::Width).expect("Phase 2 VM test failed");
+        assert!(passed.contains(&"TestPhase2Complete".to_owned()));
+
+        // Verify comment-preserving formatter round-trip
+        let formatted = format_str("phase2.qg", src).expect("format succeeds");
+        assert!(formatted.contains("// Const-generic width-polymorphic QFT!"));
+        assert!(formatted.contains("type Angle = float64"));
+    }
+
+    #[test]
+    fn test_phase4_hugr_graph_qasm2_qir_base_and_sabre_routing_equivalence() {
+        let src = r#"package phase4
+func LongRangeGHZ(q qreg[4]) unitary {
+    H(q[0])
+    CX(q[0], q[3])
+    CX(q[3], q[1])
+    CX(q[1], q[2])
+}
+"#;
+        // 1. OpenQASM 2.0
+        let out_q2 = compile_str("p4.qg", src, TargetBackend::OpenQasm2, SynthMode::Width)
+            .expect("qasm2 compiles");
+        assert!(out_q2.artifact.contains("OPENQASM 2.0;"));
+        assert!(out_q2.artifact.contains("qreg q[4];"));
+
+        // 2. QIR Base Profile (static qubit indices via inttoptr)
+        let out_qb = compile_str("p4.qg", src, TargetBackend::QirBase, SynthMode::Width)
+            .expect("qir base compiles");
+        assert!(out_qb.artifact.contains("base_profile"));
+        assert!(out_qb.artifact.contains("inttoptr (i64 0 to ptr)"));
+
+        // 3. Genuine HUGR v1 linear dataflow graph with nodes & edges
+        let out_hugr = compile_str("p4.qg", src, TargetBackend::Hugr, SynthMode::Width)
+            .expect("hugr compiles");
+        assert!(out_hugr.artifact.contains("\"extensions\": [\"tket2.quantum\"]"));
+        assert!(out_hugr.artifact.contains("\"nodes\":"));
+        assert!(out_hugr.artifact.contains("\"edges\":"));
+        assert!(out_hugr.artifact.contains("\"name\": \"CX\""));
+
+        // 4. SABRE hardware routing on a 4-qubit linear chain + statevector semantic equivalence!
+        let func = &out_q2.mir.funcs[0];
+        let dev = DeviceTarget::linear_chain(4);
+        let routed = transpile_circuit(&func.body, &dev).expect("SABRE routing succeeds");
+        assert!(routed.inserted_swaps >= 2);
+
+        let mut sv_routed = StatevectorSim::new();
+        sv_routed.execute_stmts(&routed.stmts);
+        // On a GHZ state (|0000> + |1111>)/sqrt(2), P(|0000>) = 0.5 and P(|1111>) = 0.5 regardless of qubit permutation!
+        let all_phys: Vec<_> = (0..4).map(|i| qgo_mir::QubitWire::new("phys", i)).collect();
+        assert!((sv_routed.prob_wires_basis(&all_phys, 0b0000) - 0.5).abs() < 1e-10);
+        assert!((sv_routed.prob_wires_basis(&all_phys, 0b1111) - 0.5).abs() < 1e-10);
+    }
+
+    #[test]
+    fn test_phase6_stdlib_packages_and_qualified_imports() {
+        let src = r#"package phase6_app
+
+import (
+    m "std/math"
+    "std/slices"
+    "std/testing"
+    "std/q_qft"
+    "std/q_grover"
+    "std/q_arith"
+    "std/q_chem"
+)
+
+func ClassicalStdTest() int {
+    g := m.Gcd(48, 18)
+    p := m.PowInt(2, 5)
+    c := m.Clamp(15.0, 0.0, 10.0)
+    xs := []int{1, 2, 3, 4}
+    rev := slices.ReverseInts(xs)
+    sum := slices.SumInts(rev)
+    if testing.AssertEq(g, 6) != 0 {
+        return -1
+    }
+    if testing.AssertEq(p, 32) != 0 {
+        return -2
+    }
+    if testing.AssertClose(c, 10.0, 1e-9) != 0 {
+        return -3
+    }
+    return sum + g + p
+}
+
+func Mark111(r qreg[3]) unitary {
+    ctrl(r[0:2]) Z(r[2])
+}
+
+func TestStdQftRoundtrip(r qreg[3]) unitary {
+    X(r[0])
+    X(r[2])
+    qft.QFT[3](r)
+    qft.IQFT[3](r)
+}
+
+func TestStdGrover3(r qreg[3]) unitary {
+    grover.GroverSearch[3](r, Mark111, 2)
+}
+
+func TestStdArithInc(a qint[3]) qfree {
+    qarith.Inc[3](a)
+    qarith.Inc[3](a)
+    qarith.Inc[3](a)
+}
+
+func TestStdChemLayer(r qreg[2]) unitary {
+    qchem.HardwareEfficientLayer[2](r, 0.5)
+    qchem.PauliZZ(r[0], r[1], 0.25)
+}
+"#;
+        let out = compile_str("phase6_app.qg", src, TargetBackend::OpenQasm3, SynthMode::Width)
+            .unwrap_or_else(|(sm, diags)| {
+                panic!(
+                    "phase6 stdlib compile failed:\n{}",
+                    diags.iter().map(|d| d.render(&sm)).collect::<Vec<_>>().join("\n")
+                )
+            });
+
+        // 1. Classical VM test using std/math, std/slices, std/testing
+        let mut vm = QGoVM::new(&out.ast, SynthMode::Width);
+        let res = vm.call_function("ClassicalStdTest", Vec::new()).expect("vm eval");
+        assert_eq!(res.as_int(), 10 + 6 + 32);
+
+        // 2. QFT[3] + IQFT[3] exact roundtrip: |101> (5) -> QFT -> IQFT -> |101> with P=1.0
+        let f_qft = out.mir.funcs.iter().find(|f| f.name == "TestStdQftRoundtrip").unwrap();
+        let mut sim_qft = StatevectorSim::new();
+        sim_qft.execute_func(f_qft);
+        let ws: Vec<_> = (0..3).map(|i| qgo_mir::QubitWire::new("r", i)).collect();
+        assert!((sim_qft.prob_wires_basis(&ws, 0b101) - 1.0).abs() < 1e-10);
+
+        // 3. Generic GroverSearch[3] with Mark111 oracle finds |111> with P > 0.94!
+        let f_grov = out.mir.funcs.iter().find(|f| f.name == "TestStdGrover3").unwrap();
+        let mut sim_grov = StatevectorSim::new();
+        sim_grov.execute_func(f_grov);
+        let p111 = sim_grov.prob_wires_basis(&ws, 0b111);
+        assert!(p111 > 0.94, "expected Grover P(|111>) > 0.94, got {}", p111);
+
+        // 4. Generic Inc[3] x3 produces |011> (3)
+        let f_inc = out.mir.funcs.iter().find(|f| f.name == "TestStdArithInc").unwrap();
+        let mut sim_inc = StatevectorSim::new();
+        sim_inc.execute_func(f_inc);
+        let aws: Vec<_> = (0..3).map(|i| qgo_mir::QubitWire::new("a", i)).collect();
+        assert!((sim_inc.prob_wires_basis(&aws, 3) - 1.0).abs() < 1e-10);
+    }
+
+    #[test]
+    fn test_phase7_svg_debugger_docs_and_qpu_providers() {
+        let src = r#"package demo
+func Bell(a qubit, b qubit) unitary {
+    H(a)
+    CX(a, b)
+}
+"#;
+        // 1. SVG circuit diagram
+        let (fname, svg) = visualize_svg("bell.qg", src, Some("Bell"), SynthMode::Width)
+            .expect("svg succeeds");
+        assert_eq!(fname, "Bell");
+        assert!(svg.starts_with("<svg "));
+        assert!(svg.contains("QGo Circuit: Bell"));
+        assert!(svg.contains("</svg>"));
+
+        // 2. Step-by-step quantum debugger trace
+        let trace = debug_trace_str("bell.qg", src, Some("Bell"), SynthMode::Width)
+            .expect("debug trace");
+        assert!(trace.contains("QGo Quantum Step Debugger: `Bell`"));
+        assert!(trace.contains("ENTANGLED"));
+
+        // 3. Documentation generator
+        let docs = generate_docs("bell.qg", src).expect("docs");
+        assert!(docs.contains("# Package `demo`"));
+        assert!(docs.contains("## `func Bell(a qubit, b qubit) unitary`"));
+
+        // 4. Pluggable QPU Providers (LocalSim + OpenQASM + QIR)
+        let out = compile_str("bell.qg", src, TargetBackend::OpenQasm3, SynthMode::Width)
+            .expect("compile");
+        let sim_res = LocalSimProvider
+            .submit(
+                &out.mir,
+                &JobSpec {
+                    entry_func: Some("Bell".into()),
+                    shots: 200,
+                    seed: 7,
+                    device: Some(DeviceTarget::linear_chain(2)),
+                    noise: None,
+                },
+            )
+            .expect("local sim submit");
+        assert_eq!(sim_res.shots, 200);
+        let c00 = *sim_res.counts.get("00").unwrap_or(&0);
+        let c11 = *sim_res.counts.get("11").unwrap_or(&0);
+        assert_eq!(c00 + c11, 200);
+        assert!(c00 > 50 && c11 > 50);
+
+        let qasm_res = OpenQasmExportProvider { version_2: false }
+            .submit(&out.mir, &JobSpec::default())
+            .expect("qasm provider");
+        assert!(qasm_res.exported_payload.unwrap().contains("OPENQASM 3.0;"));
+
+        let qir_res = QirExportProvider {
+            profile: QirProfile::Base,
+        }
+        .submit(&out.mir, &JobSpec::default())
+        .expect("qir provider");
+        assert!(qir_res.exported_payload.unwrap().contains("base_profile"));
     }
 }

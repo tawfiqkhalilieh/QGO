@@ -3,47 +3,129 @@ use std::fs;
 use std::path::PathBuf;
 use std::process;
 use qgo_driver::{
-    build_native_executable, compile_str, format_str, run_main_vm, run_tests_vm,
-    simulate_and_verify, visualize_gif, TargetBackend,
+    build_native_executable, compile_str, debug_trace_str, estimate_surface_code, format_str,
+    generate_docs, init_project, run_main_vm, run_tests_vm, simulate_and_verify, visualize_gif,
+    visualize_svg, DeviceTarget, JobSpec, LocalSimProvider, QpuProvider, TargetBackend,
 };
-use qgo_lsp::publish_diagnostics_json;
+use qgo_lsp::{publish_diagnostics_json, LspServer};
 use qgo_opt::SynthMode;
+use qgo_sim::NoiseModel;
 
 fn print_usage() {
-    eprintln!("QGo Quantum Compiler (qgo v0.1.0)");
-    eprintln!("Usage:");
-    eprintln!("  qgo build <file.qg> [--target=qasm|qir|hugr|rs|native] [-o <out>] [--synth-mode=width|depth]");
-    eprintln!("  qgo run   <file.qg> [--synth-mode=width|depth]");
-    eprintln!("  qgo test  <file.qg>");
-    eprintln!("  qgo estimate <file.qg> [--synth-mode=width|depth]");
-    eprintln!("  qgo viz   <file.qg> [func_name] [-o <out.gif>]");
-    eprintln!("  qgo fmt   <file.qg>");
-    eprintln!("  qgo lsp   <file.qg>");
+    println!("QGo Quantum Compiler (qgo v{})", env!("CARGO_PKG_VERSION"));
+    println!("Usage:");
+    println!("  qgo init     <name>");
+    println!("  qgo check    <file.qg>");
+    println!("  qgo build    <file.qg> [--target=qasm|qasm2|qir|qir-base|hugr|rs|native] [--device=linear|grid|all-to-all] [-o <out>] [--synth-mode=width|depth]");
+    println!("  qgo run      <file.qg> [--shots=<N>] [--seed=<u64>] [--entry=<func>] [--device=linear|grid|all-to-all] [--noise=<p1>,<p2>] [--synth-mode=width|depth]");
+    println!("  qgo test     <file.qg> [--synth-mode=width|depth]");
+    println!("  qgo estimate <file.qg> [--surface-code] [--synth-mode=width|depth]");
+    println!("  qgo debug    <file.qg> [func_name] [--synth-mode=width|depth]");
+    println!("  qgo doc      <file.qg>");
+    println!("  qgo viz      <file.qg> [func_name] [--format=gif|svg] [-o <out>]");
+    println!("  qgo fmt      <file.qg> [-w|--check]");
+    println!("  qgo lsp      [--stdio | <file.qg>]");
+    println!("  qgo --version | --help");
+}
+
+fn parse_device_flag(val: &str, qubits: usize) -> Option<DeviceTarget> {
+    let n = qubits.max(4);
+    match val {
+        "linear" => Some(DeviceTarget::linear_chain(n)),
+        "grid" => {
+            let side = ((n as f64).sqrt().ceil() as usize).max(2);
+            Some(DeviceTarget::grid(side, side))
+        }
+        "all-to-all" => Some(DeviceTarget::all_to_all(n)),
+        _ => None,
+    }
+}
+
+fn parse_noise_flag(val: &str) -> Option<NoiseModel> {
+    let parts: Vec<f64> = val
+        .split(',')
+        .filter_map(|p| p.trim().parse::<f64>().ok())
+        .collect();
+    if parts.is_empty() {
+        return None;
+    }
+    let p1 = parts[0];
+    let p2 = parts.get(1).copied().unwrap_or(p1 * 10.0);
+    Some(NoiseModel::depolarizing(p1, p2))
 }
 
 fn main() {
     let args: Vec<String> = env::args().collect();
-    if args.len() < 3 {
+    if args.len() < 2 {
         print_usage();
         process::exit(1);
     }
 
     let subcmd = args[1].as_str();
+
+    if matches!(subcmd, "--version" | "-V" | "version") {
+        println!("qgo {}", env!("CARGO_PKG_VERSION"));
+        return;
+    }
+    if matches!(subcmd, "--help" | "-h" | "help") {
+        print_usage();
+        return;
+    }
+
+    // `qgo lsp --stdio` does not require a filepath
+    if subcmd == "lsp" && (args.len() == 2 || args.iter().any(|a| a == "--stdio")) {
+        let mut srv = LspServer::new();
+        if let Err(e) = srv.run_stdio() {
+            eprintln!("qgo lsp error: {}", e);
+            process::exit(1);
+        }
+        return;
+    }
+
+    if args.len() < 3 {
+        print_usage();
+        process::exit(1);
+    }
+
+    if subcmd == "init" {
+        let name = &args[2];
+        let dir = PathBuf::from(name);
+        if let Err(e) = init_project(&dir, name) {
+            eprintln!("error: {}", e);
+            process::exit(1);
+        }
+        println!("Initialized QGo project `{}` (qgo.toml + main.qg)", name);
+        return;
+    }
+
     let filepath = &args[2];
     let mut target = TargetBackend::OpenQasm3;
     let mut synth_mode = SynthMode::Width;
     let mut native_bin = false;
     let mut out_path: Option<PathBuf> = None;
+    let mut shots: Option<usize> = None;
+    let mut seed: u64 = 42;
+    let mut entry_func: Option<String> = None;
+    let mut device_flag: Option<String> = None;
+    let mut noise_flag: Option<NoiseModel> = None;
+    let mut surface_code = false;
+    let mut viz_format = "gif".to_string();
+    let mut fmt_write = false;
+    let mut fmt_check = false;
 
     let mut i = 3;
     while i < args.len() {
         let arg = &args[i];
         if arg == "--target=qir" {
             target = TargetBackend::Qir;
+        } else if arg == "--target=qir-base" {
+            target = TargetBackend::QirBase;
         } else if arg == "--target=hugr" {
             target = TargetBackend::Hugr;
         } else if arg == "--target=qasm" {
             target = TargetBackend::OpenQasm3;
+        } else if arg == "--target=qasm2" {
+            target = TargetBackend::OpenQasm2;
         } else if arg == "--target=rs" {
             target = TargetBackend::Rust;
         } else if arg == "--target=native" {
@@ -53,6 +135,26 @@ fn main() {
             synth_mode = SynthMode::Depth;
         } else if arg == "--synth-mode=width" {
             synth_mode = SynthMode::Width;
+        } else if let Some(v) = arg.strip_prefix("--shots=") {
+            shots = v.parse::<usize>().ok();
+        } else if let Some(v) = arg.strip_prefix("--seed=") {
+            if let Ok(s) = v.parse::<u64>() {
+                seed = s;
+            }
+        } else if let Some(v) = arg.strip_prefix("--entry=") {
+            entry_func = Some(v.to_string());
+        } else if let Some(v) = arg.strip_prefix("--device=") {
+            device_flag = Some(v.to_string());
+        } else if let Some(v) = arg.strip_prefix("--noise=") {
+            noise_flag = parse_noise_flag(v);
+        } else if arg == "--surface-code" {
+            surface_code = true;
+        } else if let Some(v) = arg.strip_prefix("--format=") {
+            viz_format = v.to_string();
+        } else if arg == "-w" || arg == "--write" {
+            fmt_write = true;
+        } else if arg == "--check" {
+            fmt_check = true;
         } else if arg == "-o" && i + 1 < args.len() {
             out_path = Some(PathBuf::from(&args[i + 1]));
             i += 1;
@@ -69,6 +171,23 @@ fn main() {
     };
 
     match subcmd {
+        "check" => match compile_str(filepath, &src, TargetBackend::OpenQasm3, synth_mode) {
+            Ok(out) => {
+                println!(
+                    "[OK] {} ({} functions, {} logical qubits, {} peak ancillas)",
+                    filepath,
+                    out.mir.funcs.len(),
+                    out.resources.logical_qubits,
+                    out.resources.ancilla_qubits
+                );
+            }
+            Err((sm, diags)) => {
+                for d in diags {
+                    eprint!("{}", d.render(&sm));
+                }
+                process::exit(1);
+            }
+        },
         "build" => {
             if native_bin {
                 let bin_dest = out_path.unwrap_or_else(|| PathBuf::from("a.out"));
@@ -105,6 +224,14 @@ fn main() {
                 println!("Toffoli (CCX) Gates: {}", out.resources.toffoli_gates);
                 println!("Estimated T-Count  : {}", out.resources.t_count);
                 println!("Circuit Gate Depth : {}", out.resources.circuit_depth);
+                if surface_code {
+                    let sc = estimate_surface_code(&out.resources, 1e-3, 1e-2, 1000.0);
+                    println!("--- Fault-Tolerant Surface Code Estimate (p_phys=1e-3, budget=1e-2, cycle=1us) ---");
+                    println!("Code Distance (d)  : {}", sc.code_distance);
+                    println!("Physical Qubits    : {}", sc.total_physical_qubits);
+                    println!("Magic Factories    : {}", sc.magic_state_factories);
+                    println!("Runtime (ms)       : {:.4}", sc.estimated_runtime_ms);
+                }
             }
             Err((sm, diags)) => {
                 for d in diags {
@@ -115,9 +242,49 @@ fn main() {
         },
         "run" => match compile_str(filepath, &src, target, synth_mode) {
             Ok(out) => {
+                if let Some(n_shots) = shots {
+                    let total_q = out.resources.logical_qubits + out.resources.ancilla_qubits;
+                    let device = device_flag
+                        .as_deref()
+                        .and_then(|d| parse_device_flag(d, total_q));
+                    let spec = JobSpec {
+                        entry_func,
+                        shots: n_shots,
+                        seed,
+                        device,
+                        noise: noise_flag,
+                    };
+                    let provider = LocalSimProvider;
+                    match provider.submit(&out.mir, &spec) {
+                        Ok(res) => {
+                            println!(
+                                "=== QGo Shot Sampling: `{}` ({} shots, backend={}, swaps={}) ===",
+                                res.entry_func, res.shots, res.backend_name, res.inserted_swaps
+                            );
+                            for (bits, count) in &res.counts {
+                                let pct = (*count as f64 / res.shots.max(1) as f64) * 100.0;
+                                println!("  |{}\u{27E9} : {:>6} ({:>5.1}%)", bits, count, pct);
+                            }
+                        }
+                        Err(msg) => {
+                            eprintln!("[FAIL] {}", msg);
+                            process::exit(1);
+                        }
+                    }
+                    return;
+                }
+
                 let extra_args: Vec<String> = args[3..]
                     .iter()
-                    .filter(|a| !a.starts_with("--target=") && !a.starts_with("--synth-mode="))
+                    .filter(|a| {
+                        !a.starts_with("--target=")
+                            && !a.starts_with("--synth-mode=")
+                            && !a.starts_with("--shots=")
+                            && !a.starts_with("--seed=")
+                            && !a.starts_with("--entry=")
+                            && !a.starts_with("--device=")
+                            && !a.starts_with("--noise=")
+                    })
                     .cloned()
                     .collect();
                 match run_main_vm(&out.ast, synth_mode, extra_args) {
@@ -186,27 +353,86 @@ fn main() {
                 process::exit(1);
             }
         },
-        "viz" => {
+        "debug" => {
             let func_arg = args[3..]
                 .iter()
-                .find(|a| !a.starts_with('-') && Some(PathBuf::from(a.as_str())) != out_path)
+                .find(|a| !a.starts_with('-'))
                 .map(|s| s.as_str());
-            let gif_dest = out_path.unwrap_or_else(|| PathBuf::from("memory_trace.gif"));
-            match visualize_gif(filepath, &src, func_arg, None, synth_mode, &gif_dest) {
-                Ok((fname, nframes, nbytes)) => {
-                    println!(
-                        "[VIZ] Generated {:?} for `{}` ({} frames, {} bytes)",
-                        gif_dest, fname, nframes, nbytes
-                    );
-                }
+            match debug_trace_str(filepath, &src, func_arg, synth_mode) {
+                Ok(trace) => print!("{}", trace),
                 Err(msg) => {
                     eprintln!("{}", msg);
                     process::exit(1);
                 }
             }
         }
+        "doc" => match generate_docs(filepath, &src) {
+            Ok(md) => print!("{}", md),
+            Err(msg) => {
+                eprintln!("{}", msg);
+                process::exit(1);
+            }
+        },
+        "viz" => {
+            let func_arg = args[3..]
+                .iter()
+                .find(|a| !a.starts_with('-') && Some(PathBuf::from(a.as_str())) != out_path)
+                .map(|s| s.as_str());
+            if viz_format == "svg"
+                || out_path
+                    .as_ref()
+                    .and_then(|p| p.extension())
+                    .and_then(|s| s.to_str())
+                    == Some("svg")
+            {
+                let svg_dest = out_path.unwrap_or_else(|| PathBuf::from("circuit.svg"));
+                match visualize_svg(filepath, &src, func_arg, synth_mode) {
+                    Ok((fname, svg)) => {
+                        let _ = fs::write(&svg_dest, &svg);
+                        println!(
+                            "[VIZ] Generated SVG {:?} for `{}` ({} bytes)",
+                            svg_dest,
+                            fname,
+                            svg.len()
+                        );
+                    }
+                    Err(msg) => {
+                        eprintln!("{}", msg);
+                        process::exit(1);
+                    }
+                }
+            } else {
+                let gif_dest = out_path.unwrap_or_else(|| PathBuf::from("memory_trace.gif"));
+                match visualize_gif(filepath, &src, func_arg, None, synth_mode, &gif_dest) {
+                    Ok((fname, nframes, nbytes)) => {
+                        println!(
+                            "[VIZ] Generated {:?} for `{}` ({} frames, {} bytes)",
+                            gif_dest, fname, nframes, nbytes
+                        );
+                    }
+                    Err(msg) => {
+                        eprintln!("{}", msg);
+                        process::exit(1);
+                    }
+                }
+            }
+        }
         "fmt" => match format_str(filepath, &src) {
-            Ok(formatted) => print!("{}", formatted),
+            Ok(formatted) => {
+                if fmt_check {
+                    if formatted != src {
+                        eprintln!("error: `{}` is not formatted; run `qgo fmt -w {}`", filepath, filepath);
+                        process::exit(1);
+                    }
+                } else if fmt_write {
+                    if let Err(e) = fs::write(filepath, &formatted) {
+                        eprintln!("error: failed to write `{}`: {}", filepath, e);
+                        process::exit(1);
+                    }
+                } else {
+                    print!("{}", formatted);
+                }
+            }
             Err((sm, diags)) => {
                 for d in diags {
                     eprint!("{}", d.render(&sm));

@@ -1,0 +1,69 @@
+package math
+
+const Pi = 3.141592653589793
+const Tau = 6.283185307179586
+const E = 2.718281828459045
+const Sqrt2 = 1.4142135623730951
+
+func Clamp(x float64, lo float64, hi float64) float64 {
+    if x < lo {
+        return lo
+    }
+    if x > hi {
+        return hi
+    }
+    return x
+}
+
+func MinFloat(a float64, b float64) float64 {
+    if a < b {
+        return a
+    }
+    return b
+}
+
+func MaxFloat(a float64, b float64) float64 {
+    if a > b {
+        return a
+    }
+    return b
+}
+
+func DegToRad(deg float64) float64 {
+    return deg * Pi / 180.0
+}
+
+func RadToDeg(rad float64) float64 {
+    return rad * 180.0 / Pi
+}
+
+func Gcd(a int, b int) int {
+    x := a
+    y := b
+    if x < 0 {
+        x = -x
+    }
+    if y < 0 {
+        y = -y
+    }
+    for y != 0 {
+        t := x % y
+        x = y
+        y = t
+    }
+    return x
+}
+
+func PowInt(base int, exp int) int {
+    res := 1
+    b := base
+    e := exp
+    for e > 0 {
+        if (e & 1) == 1 {
+            res = res * b
+        }
+        b = b * b
+        e = e >> 1
+    }
+    return res
+}

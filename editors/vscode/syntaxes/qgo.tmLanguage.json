@@ -1,0 +1,69 @@
+{
+  "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+  "name": "QGo",
+  "scopeName": "source.qgo",
+  "patterns": [
+    { "include": "#comments" },
+    { "include": "#strings" },
+    { "include": "#keywords" },
+    { "include": "#quantum-modifiers" },
+    { "include": "#types" },
+    { "include": "#gates" },
+    { "include": "#numbers" }
+  ],
+  "repository": {
+    "comments": {
+      "patterns": [
+        { "name": "comment.line.double-slash.qgo", "match": "//.*$" },
+        { "name": "comment.block.qgo", "begin": "/\\*", "end": "\\*/" }
+      ]
+    },
+    "strings": {
+      "patterns": [
+        {
+          "name": "string.quoted.double.qgo",
+          "begin": "\"",
+          "end": "\"",
+          "patterns": [{ "name": "constant.character.escape.qgo", "match": "\\\\." }]
+        }
+      ]
+    },
+    "keywords": {
+      "patterns": [
+        {
+          "name": "keyword.control.qgo",
+          "match": "\\b(package|import|func|var|const|type|struct|interface|if|else|switch|case|default|for|range|return|break|continue|defer|map|true|false|nil)\\b"
+        }
+      ]
+    },
+    "quantum-modifiers": {
+      "patterns": [
+        {
+          "name": "storage.modifier.quantum.qgo",
+          "match": "\\b(unitary|qfree|adj|ctrl)\\b"
+        }
+      ]
+    },
+    "types": {
+      "patterns": [
+        {
+          "name": "support.type.qgo",
+          "match": "\\b(qubit|qreg|qint|qfixed|int|int32|int64|uint|uint64|byte|rune|float32|float64|complex128|bool|string)\\b"
+        }
+      ]
+    },
+    "gates": {
+      "patterns": [
+        {
+          "name": "support.function.quantum.qgo",
+          "match": "\\b(H|X|Y|Z|S|Sdg|T|Tdg|CX|CZ|CCX|SWAP|Rx|Ry|Rz|Phase|qalloc|measure|reset)\\b"
+        }
+      ]
+    },
+    "numbers": {
+      "patterns": [
+        { "name": "constant.numeric.qgo", "match": "\\b(0x[0-9a-fA-F_]+|0b[01_]+|0o[0-7_]+|[0-9]+(\\.[0-9]+)?([eE][+-]?[0-9]+)?)\\b" }
+      ]
+    }
+  }
+}

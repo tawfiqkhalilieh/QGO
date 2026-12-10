@@ -76,6 +76,15 @@ func TriggersASI(kind string, lexeme string) -> bool {
     if lexeme == "return" || lexeme == "break" || lexeme == "continue" || lexeme == "qubit" {
         return true
     }
+    if lexeme == "int" || lexeme == "int32" || lexeme == "int64" || lexeme == "uint" || lexeme == "uint64" {
+        return true
+    }
+    if lexeme == "float32" || lexeme == "float64" || lexeme == "complex128" || lexeme == "bool" || lexeme == "string" {
+        return true
+    }
+    if lexeme == "byte" || lexeme == "rune" || lexeme == "unitary" || lexeme == "qfree" || lexeme == "true" || lexeme == "false" || lexeme == "nil" {
+        return true
+    }
     if lexeme == "++" || lexeme == "--" || lexeme == ")" || lexeme == "]" || lexeme == "}" {
         return true
     }

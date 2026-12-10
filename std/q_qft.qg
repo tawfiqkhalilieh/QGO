@@ -1,0 +1,23 @@
+package qft
+
+const PiQft = 3.141592653589793
+
+// Generic N-qubit Quantum Fourier Transform parameterized by const width N.
+func QFT[const N int](reg qreg[N]) unitary {
+    for i := 0; i < N; i++ {
+        H(reg[i])
+        angle := PiQft / 2.0
+        for j := i + 1; j < N; j++ {
+            ctrl(reg[j]) Phase(angle, reg[i])
+            angle = angle / 2.0
+        }
+    }
+    for k := 0; k < N / 2; k++ {
+        SWAP(reg[k], reg[N - 1 - k])
+    }
+}
+
+// Generic N-qubit Inverse Quantum Fourier Transform via exact structural adjoint.
+func IQFT[const N int](reg qreg[N]) unitary {
+    adj QFT[N](reg)
+}

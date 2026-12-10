@@ -1,5 +1,7 @@
 //! `qgo_mir`: Mid-Level Quantum IR featuring explicit `Conjugate` blocks,
-//! logical qubit wire addressing, and `defer adj` scope lowering.
+//! logical qubit wire addressing, `defer adj` scope lowering, and unified Hybrid SSA CFG IR.
+
+pub mod hybrid;
 
 use std::collections::HashMap;
 use qgo_hir::HirModule;
@@ -8,7 +10,7 @@ use qgo_syntax::{
 };
 
 /// Logical qubit wire reference `(register_name, bit_index)`.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct QubitWire {
     pub reg: String,
     pub index: usize,
@@ -88,15 +90,18 @@ impl MirGateKind {
     }
 }
 
-/// Quantum arithmetic comparison/binary operation in MIR prior toPass 4 synthesis.
+/// Quantum arithmetic comparison/binary operation in MIR prior to Pass 4 synthesis.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum QuantumCmpKind {
     Add,
     Sub,
     Xor,
     Eq,
+    NotEq,
     Lt,
+    LtEq,
     Gt,
+    GtEq,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -127,14 +132,16 @@ pub enum MirStmt {
         action: Vec<MirStmt>,
         target: Option<String>,
     },
-    /// High-level quantum conditional (`if <qfree_expr> { then_body }`) lowered by Pass 4 (`qgo_opt`).
+    /// High-level quantum conditional (`if <qfree_expr> { then_body } [else { else_body }]`) lowered by Pass 4 (`qgo_opt`).
     QuantumIf {
         op: QuantumCmpKind,
         lhs_reg: String,
         rhs_reg: Option<String>,
         rhs_const: Option<i64>,
         width: usize,
+        controls: Vec<QubitWire>,
         then_body: Vec<MirStmt>,
+        else_body: Vec<MirStmt>,
     },
     /// High-level quantum arithmetic (`CuccaroAdd(a, b)` / `a + b`) lowered by Pass 4 (`qgo_opt`).
     QuantumArith {
@@ -142,6 +149,7 @@ pub enum MirStmt {
         lhs_reg: String,
         rhs_reg: String,
         width: usize,
+        controls: Vec<QubitWire>,
     },
     /// Mid-circuit measurement into classical bit variable.
     Measure {
@@ -198,16 +206,20 @@ pub fn lower_to_mir(hir: &HirModule) -> MirModule {
     let mut mir_funcs = Vec::new();
     for item in &hir.ast.items {
         if let TopLevelDecl::Func(f) = item {
-            let mut local_ints = HashMap::new();
+            let mut local_ints = hir.const_ints.clone();
             for (k, v) in &hir.consts {
-                local_ints.insert(k.clone(), *v as i64);
+                local_ints.entry(k.clone()).or_insert(*v as i64);
             }
+            let local_floats = hir.const_floats.clone();
             let mut lowerer = MirLowerer {
                 hir,
                 func_map: &func_map,
                 reg_widths: HashMap::new(),
                 local_ints,
+                local_floats,
                 current_purity: f.purity,
+                inline_depth: 0,
+                inline_counter: 0,
             };
             mir_funcs.push(lowerer.lower_func(f));
         }
@@ -224,7 +236,10 @@ struct MirLowerer<'a> {
     func_map: &'a HashMap<String, &'a FuncDecl>,
     reg_widths: HashMap<String, usize>,
     local_ints: HashMap<String, i64>,
+    local_floats: HashMap<String, f64>,
     current_purity: PurityMod,
+    inline_depth: usize,
+    inline_counter: usize,
 }
 
 impl<'a> MirLowerer<'a> {
@@ -385,6 +400,8 @@ impl<'a> MirLowerer<'a> {
                 other => {
                     if let Some(val) = self.eval_int(other) {
                         self.local_ints.insert(name.clone(), val);
+                    } else if let Some(fval) = self.try_eval_float(other) {
+                        self.local_floats.insert(name.clone(), fval);
                     }
                     Vec::new()
                 }
@@ -412,6 +429,7 @@ impl<'a> MirLowerer<'a> {
                                         lhs_reg: src_reg,
                                         rhs_reg: tname.clone(),
                                         width: w,
+                                        controls: controls.to_vec(),
                                     }];
                                 }
                             }
@@ -419,6 +437,8 @@ impl<'a> MirLowerer<'a> {
                     }
                     if let Some(val) = self.eval_int(value) {
                         self.local_ints.insert(tname.clone(), val);
+                    } else if let Some(fval) = self.try_eval_float(value) {
+                        self.local_floats.insert(tname.clone(), fval);
                     }
                 }
                 Vec::new()
@@ -430,14 +450,43 @@ impl<'a> MirLowerer<'a> {
                 }
                 ModKind::Ctrl(ctrl_exprs) => {
                     let mut new_ctrls = controls.to_vec();
+                    let mut neg_wires = Vec::new();
                     for ce in ctrl_exprs {
-                        new_ctrls.extend(self.resolve_wires(ce));
+                        if let Expr::Unary {
+                            op: qgo_syntax::UnOp::Not,
+                            expr: inner_c,
+                            ..
+                        } = ce
+                        {
+                            let ws = self.resolve_wires(inner_c);
+                            neg_wires.extend(ws.clone());
+                            new_ctrls.extend(ws);
+                        } else {
+                            new_ctrls.extend(self.resolve_wires(ce));
+                        }
                     }
                     let inner = self.lower_stmt(body, &[]);
-                    inner
+                    let controlled: Vec<MirStmt> = inner
                         .into_iter()
                         .map(|s| apply_controls_to_stmt(s, &new_ctrls))
-                        .collect()
+                        .collect();
+                    if neg_wires.is_empty() {
+                        controlled
+                    } else {
+                        let flip_x: Vec<MirStmt> = neg_wires
+                            .into_iter()
+                            .map(|w| MirStmt::Gate {
+                                kind: MirGateKind::X,
+                                controls: vec![],
+                                targets: vec![w],
+                            })
+                            .collect();
+                        vec![MirStmt::Conjugate {
+                            compute: flip_x,
+                            action: controlled,
+                            target: None,
+                        }]
+                    }
                 }
             },
             Stmt::If {
@@ -449,14 +498,20 @@ impl<'a> MirLowerer<'a> {
                 if let Some((op, lhs_reg, rhs_reg, rhs_const, width)) =
                     self.extract_quantum_cond(cond)
                 {
-                    let then_body = self.lower_block(then_block, controls);
+                    let then_body = self.lower_block(then_block, &[]);
+                    let else_body = else_block
+                        .as_ref()
+                        .map(|b| self.lower_block(b, &[]))
+                        .unwrap_or_default();
                     vec![MirStmt::QuantumIf {
                         op,
                         lhs_reg,
                         rhs_reg,
                         rhs_const,
                         width,
+                        controls: controls.to_vec(),
                         then_body,
+                        else_body,
                     }]
                 } else {
                     if let Some(cval) = self.eval_int(cond) {
@@ -520,6 +575,22 @@ impl<'a> MirLowerer<'a> {
                     body: body_stmts,
                 }]
             }
+            Stmt::ForRange {
+                key, iter, body, ..
+            } => {
+                // Static unrolling for `for i := range reg` over a quantum register!
+                if let Expr::Ident(rname, _) = iter {
+                    if let Some(&width) = self.reg_widths.get(rname) {
+                        let mut unrolled = Vec::new();
+                        for idx in 0..width {
+                            self.local_ints.insert(key.clone(), idx as i64);
+                            unrolled.extend(self.lower_block(body, controls));
+                        }
+                        return unrolled;
+                    }
+                }
+                Vec::new()
+            }
             Stmt::Block(b) => self.lower_block(b, controls),
             Stmt::Expr { expr, .. } => self.lower_expr_call(expr, controls),
             _ => Vec::new(),
@@ -555,14 +626,43 @@ impl<'a> MirLowerer<'a> {
                 }
                 ModKind::Ctrl(cs) => {
                     let mut new_ctrls = controls.to_vec();
+                    let mut neg_wires = Vec::new();
                     for c in cs {
-                        new_ctrls.extend(self.resolve_wires(c));
+                        if let Expr::Unary {
+                            op: qgo_syntax::UnOp::Not,
+                            expr: inner_c,
+                            ..
+                        } = c
+                        {
+                            let ws = self.resolve_wires(inner_c);
+                            neg_wires.extend(ws.clone());
+                            new_ctrls.extend(ws);
+                        } else {
+                            new_ctrls.extend(self.resolve_wires(c));
+                        }
                     }
                     let inner_stmts = self.lower_expr_call(inner, &[]);
-                    inner_stmts
+                    let controlled: Vec<MirStmt> = inner_stmts
                         .into_iter()
                         .map(|s| apply_controls_to_stmt(s, &new_ctrls))
-                        .collect()
+                        .collect();
+                    if neg_wires.is_empty() {
+                        controlled
+                    } else {
+                        let flip_x: Vec<MirStmt> = neg_wires
+                            .into_iter()
+                            .map(|w| MirStmt::Gate {
+                                kind: MirGateKind::X,
+                                controls: vec![],
+                                targets: vec![w],
+                            })
+                            .collect();
+                        vec![MirStmt::Conjugate {
+                            compute: flip_x,
+                            action: controlled,
+                            target: None,
+                        }]
+                    }
                 }
             },
             Expr::Call { callee, args, .. } => {
@@ -650,6 +750,23 @@ impl<'a> MirLowerer<'a> {
                     return stmts;
                 }
 
+                // CZ
+                if callee == "CZ" && args.len() == 2 {
+                    let c_wires = self.resolve_wires(&args[0]);
+                    let t_wires = self.resolve_wires(&args[1]);
+                    let mut stmts = Vec::new();
+                    for (c, t) in c_wires.into_iter().zip(t_wires.into_iter()) {
+                        let mut ctrls = controls.to_vec();
+                        ctrls.push(c);
+                        stmts.push(MirStmt::Gate {
+                            kind: MirGateKind::Z,
+                            controls: ctrls,
+                            targets: vec![t],
+                        });
+                    }
+                    return stmts;
+                }
+
                 // CCX / Toffoli
                 if matches!(callee.as_str(), "CCX" | "Toffoli") && args.len() == 3 {
                     let c0 = self.resolve_wires(&args[0]);
@@ -700,6 +817,7 @@ impl<'a> MirLowerer<'a> {
                             lhs_reg: a.clone(),
                             rhs_reg: b.clone(),
                             width: w,
+                            controls: controls.to_vec(),
                         }];
                     }
                 }
@@ -713,19 +831,60 @@ impl<'a> MirLowerer<'a> {
                         .collect();
                 }
 
-                // User-defined function inline expansion with argument wire substitution
+                // User-defined function inline expansion with scoped parameter binding & ancilla hygiene
                 if let Some(target_func) = self.func_map.get(callee).copied() {
+                    if self.inline_depth >= 32 {
+                        return Vec::new();
+                    }
+                    let saved_widths = self.reg_widths.clone();
+                    let saved_ints = self.local_ints.clone();
+                    let saved_floats = self.local_floats.clone();
+                    let saved_purity = self.current_purity;
+
                     let mut wire_subst: HashMap<String, Vec<QubitWire>> = HashMap::new();
+                    let mut new_widths: HashMap<String, usize> = HashMap::new();
+                    let mut new_ints = self.hir.const_ints.clone();
+                    for (k, v) in &self.hir.consts {
+                        new_ints.entry(k.clone()).or_insert(*v as i64);
+                    }
+                    let mut new_floats = self.hir.const_floats.clone();
+
                     for (param, arg_expr) in target_func.params.iter().zip(args.iter()) {
-                        let actual_wires = self.resolve_wires(arg_expr);
-                        if !actual_wires.is_empty() {
-                            self.reg_widths
-                                .insert(param.name.clone(), actual_wires.len());
-                            wire_subst.insert(param.name.clone(), actual_wires);
+                        if param.ty.is_quantum() {
+                            let actual_wires = self.resolve_wires(arg_expr);
+                            if !actual_wires.is_empty() {
+                                new_widths.insert(param.name.clone(), actual_wires.len());
+                                wire_subst.insert(param.name.clone(), actual_wires);
+                            }
+                        } else if matches!(param.ty, TypeExpr::Float64) {
+                            if let Some(fv) = self.try_eval_float(arg_expr) {
+                                new_floats.insert(param.name.clone(), fv);
+                            }
+                        } else if let Some(iv) = self.eval_int(arg_expr) {
+                            new_ints.insert(param.name.clone(), iv);
+                        } else if let Some(fv) = self.try_eval_float(arg_expr) {
+                            new_floats.insert(param.name.clone(), fv);
                         }
                     }
+
+                    self.inline_counter += 1;
+                    let call_id = self.inline_counter;
+                    self.inline_depth += 1;
+                    self.reg_widths = new_widths;
+                    self.local_ints = new_ints;
+                    self.local_floats = new_floats;
+                    self.current_purity = target_func.purity;
+
                     let raw_body = self.lower_block(&target_func.body, controls);
-                    return substitute_wires(raw_body, &wire_subst);
+
+                    self.inline_depth -= 1;
+                    self.reg_widths = saved_widths;
+                    self.local_ints = saved_ints;
+                    self.local_floats = saved_floats;
+                    self.current_purity = saved_purity;
+
+                    let substituted = substitute_wires(raw_body, &wire_subst);
+                    return alpha_rename_local_ancillas(substituted, call_id, &wire_subst);
                 }
 
                 Vec::new()
@@ -788,6 +947,7 @@ impl<'a> MirLowerer<'a> {
                 match op {
                     qgo_syntax::UnOp::Neg => Some(-v),
                     qgo_syntax::UnOp::Not => Some(if v == 0 { 1 } else { 0 }),
+                    qgo_syntax::UnOp::BitNot => Some(!v),
                 }
             }
             Expr::Binary { op, lhs, rhs, .. } => {
@@ -818,35 +978,63 @@ impl<'a> MirLowerer<'a> {
         }
     }
 
-    fn eval_float(&self, expr: &Expr) -> f64 {
-        if let Some(iv) = self.eval_int(expr) {
-            return iv as f64;
-        }
+    fn try_eval_float(&self, expr: &Expr) -> Option<f64> {
         match expr {
-            Expr::FloatLit(s, _) => s.parse::<f64>().unwrap_or(0.0),
-            Expr::IntLit(n, _) => *n as f64,
-            Expr::Unary { expr: inner, .. } => -self.eval_float(inner),
+            Expr::FloatLit(s, _) => s.parse::<f64>().ok(),
+            Expr::IntLit(n, _) => Some(*n as f64),
+            Expr::Ident(name, _) => self
+                .local_floats
+                .get(name)
+                .copied()
+                .or_else(|| self.hir.const_floats.get(name).copied())
+                .or_else(|| self.local_ints.get(name).map(|&n| n as f64))
+                .or_else(|| self.hir.consts.get(name).map(|&n| n as f64)),
+            Expr::Unary {
+                op: qgo_syntax::UnOp::Neg,
+                expr: inner,
+                ..
+            } => Some(-self.try_eval_float(inner)?),
             Expr::Binary { op, lhs, rhs, .. } => {
-                let l = self.eval_float(lhs);
-                let r = self.eval_float(rhs);
+                let l = self.try_eval_float(lhs)?;
+                let r = self.try_eval_float(rhs)?;
                 match op {
-                    BinOp::Add => l + r,
-                    BinOp::Sub => l - r,
-                    BinOp::Mul => l * r,
+                    BinOp::Add => Some(l + r),
+                    BinOp::Sub => Some(l - r),
+                    BinOp::Mul => Some(l * r),
                     BinOp::Div => {
                         if r.abs() > 1e-15 {
-                            l / r
+                            Some(l / r)
                         } else {
-                            0.0
+                            Some(0.0)
                         }
                     }
-                    _ => 0.0,
+                    _ => None,
                 }
             }
-            _ => std::f64::consts::FRAC_PI_4,
+            Expr::Call { callee, args, .. } => match callee.as_str() {
+                "float64" | "float32" if args.len() == 1 => self.try_eval_float(&args[0]),
+                "int" | "int64" | "uint" if args.len() == 1 => self.eval_int(&args[0]).map(|v| v as f64),
+                "sin" if args.len() == 1 => Some(self.try_eval_float(&args[0])?.sin()),
+                "cos" if args.len() == 1 => Some(self.try_eval_float(&args[0])?.cos()),
+                "tan" if args.len() == 1 => Some(self.try_eval_float(&args[0])?.tan()),
+                "sqrt" if args.len() == 1 => Some(self.try_eval_float(&args[0])?.sqrt()),
+                "abs" if args.len() == 1 => Some(self.try_eval_float(&args[0])?.abs()),
+                "exp" if args.len() == 1 => Some(self.try_eval_float(&args[0])?.exp()),
+                "log" if args.len() == 1 => Some(self.try_eval_float(&args[0])?.ln()),
+                "pow" if args.len() == 2 => Some(self.try_eval_float(&args[0])?.powf(self.try_eval_float(&args[1])?)),
+                _ => None,
+            },
+            _ => None,
         }
     }
 
+    fn eval_float(&self, expr: &Expr) -> f64 {
+        self.try_eval_float(expr)
+            .or_else(|| self.eval_int(expr).map(|v| v as f64))
+            .unwrap_or(0.0)
+    }
+
+    #[allow(clippy::type_complexity)]
     fn extract_quantum_cond(
         &self,
         cond: &Expr,
@@ -854,8 +1042,11 @@ impl<'a> MirLowerer<'a> {
         if let Expr::Binary { op, lhs, rhs, .. } = cond {
             let cmp_op = match op {
                 BinOp::Eq => QuantumCmpKind::Eq,
+                BinOp::NotEq => QuantumCmpKind::NotEq,
                 BinOp::Lt => QuantumCmpKind::Lt,
+                BinOp::LtEq => QuantumCmpKind::LtEq,
                 BinOp::Gt => QuantumCmpKind::Gt,
+                BinOp::GtEq => QuantumCmpKind::GtEq,
                 BinOp::Add => QuantumCmpKind::Add,
                 BinOp::Sub => QuantumCmpKind::Sub,
                 BinOp::BitXor => QuantumCmpKind::Xor,
@@ -946,6 +1137,7 @@ pub fn invert_stmts(stmts: &[MirStmt]) -> Vec<MirStmt> {
                 lhs_reg,
                 rhs_reg,
                 width,
+                controls,
             } => {
                 let inv_op = match op {
                     QuantumCmpKind::Add => QuantumCmpKind::Sub,
@@ -957,6 +1149,28 @@ pub fn invert_stmts(stmts: &[MirStmt]) -> Vec<MirStmt> {
                     lhs_reg: lhs_reg.clone(),
                     rhs_reg: rhs_reg.clone(),
                     width: *width,
+                    controls: controls.clone(),
+                });
+            }
+            MirStmt::QuantumIf {
+                op,
+                lhs_reg,
+                rhs_reg,
+                rhs_const,
+                width,
+                controls,
+                then_body,
+                else_body,
+            } => {
+                rev.push(MirStmt::QuantumIf {
+                    op: op.clone(),
+                    lhs_reg: lhs_reg.clone(),
+                    rhs_reg: rhs_reg.clone(),
+                    rhs_const: *rhs_const,
+                    width: *width,
+                    controls: controls.clone(),
+                    then_body: invert_stmts(then_body),
+                    else_body: invert_stmts(else_body),
                 });
             }
             other => rev.push(other.clone()),
@@ -1005,6 +1219,74 @@ pub fn apply_controls_to_stmt(stmt: MirStmt, extra_ctrls: &[QubitWire]) -> MirSt
                 target,
             }
         }
+        MirStmt::QuantumArith {
+            op,
+            lhs_reg,
+            rhs_reg,
+            width,
+            mut controls,
+        } => {
+            for c in extra_ctrls {
+                if !controls.contains(c) {
+                    controls.push(c.clone());
+                }
+            }
+            MirStmt::QuantumArith {
+                op,
+                lhs_reg,
+                rhs_reg,
+                width,
+                controls,
+            }
+        }
+        MirStmt::QuantumIf {
+            op,
+            lhs_reg,
+            rhs_reg,
+            rhs_const,
+            width,
+            mut controls,
+            then_body,
+            else_body,
+        } => {
+            for c in extra_ctrls {
+                if !controls.contains(c) {
+                    controls.push(c.clone());
+                }
+            }
+            MirStmt::QuantumIf {
+                op,
+                lhs_reg,
+                rhs_reg,
+                rhs_const,
+                width,
+                controls,
+                then_body,
+                else_body,
+            }
+        }
+        MirStmt::ClassicalIf {
+            cond_var,
+            then_body,
+            else_body,
+        } => MirStmt::ClassicalIf {
+            cond_var,
+            then_body: then_body
+                .into_iter()
+                .map(|s| apply_controls_to_stmt(s, extra_ctrls))
+                .collect(),
+            else_body: else_body
+                .into_iter()
+                .map(|s| apply_controls_to_stmt(s, extra_ctrls))
+                .collect(),
+        },
+        MirStmt::While { cond_var, body } => MirStmt::While {
+            cond_var,
+            body: body
+                .into_iter()
+                .map(|s| apply_controls_to_stmt(s, extra_ctrls))
+                .collect(),
+        },
         other => other,
     }
 }
@@ -1048,6 +1330,7 @@ fn substitute_wires(
                 lhs_reg,
                 rhs_reg,
                 width,
+                controls,
             } => {
                 let new_lhs = subst
                     .get(&lhs_reg)
@@ -1064,6 +1347,40 @@ fn substitute_wires(
                     lhs_reg: new_lhs,
                     rhs_reg: new_rhs,
                     width,
+                    controls: controls.iter().map(map_wire).collect(),
+                }
+            }
+            MirStmt::QuantumIf {
+                op,
+                lhs_reg,
+                rhs_reg,
+                rhs_const,
+                width,
+                controls,
+                then_body,
+                else_body,
+            } => {
+                let new_lhs = subst
+                    .get(&lhs_reg)
+                    .and_then(|v| v.first())
+                    .map(|w| w.reg.clone())
+                    .unwrap_or(lhs_reg);
+                let new_rhs = rhs_reg.map(|r| {
+                    subst
+                        .get(&r)
+                        .and_then(|v| v.first())
+                        .map(|w| w.reg.clone())
+                        .unwrap_or(r)
+                });
+                MirStmt::QuantumIf {
+                    op,
+                    lhs_reg: new_lhs,
+                    rhs_reg: new_rhs,
+                    rhs_const,
+                    width,
+                    controls: controls.iter().map(map_wire).collect(),
+                    then_body: substitute_wires(then_body, subst),
+                    else_body: substitute_wires(else_body, subst),
                 }
             }
             MirStmt::Measure { qubit, dst_var } => MirStmt::Measure {
@@ -1076,6 +1393,120 @@ fn substitute_wires(
             other => other,
         })
         .collect()
+}
+
+/// Alpha-renames local `QAlloc` registers inside an inlined function body to prevent name
+/// collisions when the same helper function is called multiple times in one caller.
+fn alpha_rename_local_ancillas(
+    stmts: Vec<MirStmt>,
+    call_id: usize,
+    param_subst: &HashMap<String, Vec<QubitWire>>,
+) -> Vec<MirStmt> {
+    let mut rename_map: HashMap<String, String> = HashMap::new();
+    fn collect_allocs(
+        stmts: &[MirStmt],
+        call_id: usize,
+        param_subst: &HashMap<String, Vec<QubitWire>>,
+        rename_map: &mut HashMap<String, String>,
+    ) {
+        for s in stmts {
+            match s {
+                MirStmt::QAlloc { reg, .. } => {
+                    if !param_subst.contains_key(reg) && !rename_map.contains_key(reg) {
+                        rename_map.insert(reg.clone(), format!("{}__c{}", reg, call_id));
+                    }
+                }
+                MirStmt::Conjugate { compute, action, .. } => {
+                    collect_allocs(compute, call_id, param_subst, rename_map);
+                    collect_allocs(action, call_id, param_subst, rename_map);
+                }
+                MirStmt::ClassicalIf { then_body, else_body, .. } => {
+                    collect_allocs(then_body, call_id, param_subst, rename_map);
+                    collect_allocs(else_body, call_id, param_subst, rename_map);
+                }
+                MirStmt::While { body, .. } => {
+                    collect_allocs(body, call_id, param_subst, rename_map);
+                }
+                _ => {}
+            }
+        }
+    }
+    collect_allocs(&stmts, call_id, param_subst, &mut rename_map);
+    if rename_map.is_empty() {
+        return stmts;
+    }
+
+    fn apply_rename(stmts: Vec<MirStmt>, rm: &HashMap<String, String>) -> Vec<MirStmt> {
+        let map_reg = |r: &str| rm.get(r).cloned().unwrap_or_else(|| r.to_owned());
+        let map_wire = |w: QubitWire| QubitWire::new(map_reg(&w.reg), w.index);
+        stmts
+            .into_iter()
+            .map(|s| match s {
+                MirStmt::QAlloc { reg, size, is_ancilla } => MirStmt::QAlloc {
+                    reg: map_reg(&reg),
+                    size,
+                    is_ancilla,
+                },
+                MirStmt::QFree { reg, size } => MirStmt::QFree {
+                    reg: map_reg(&reg),
+                    size,
+                },
+                MirStmt::Gate { kind, controls, targets } => MirStmt::Gate {
+                    kind,
+                    controls: controls.into_iter().map(map_wire).collect(),
+                    targets: targets.into_iter().map(map_wire).collect(),
+                },
+                MirStmt::Conjugate { compute, action, target } => MirStmt::Conjugate {
+                    compute: apply_rename(compute, rm),
+                    action: apply_rename(action, rm),
+                    target: target.map(|t| map_reg(&t)),
+                },
+                MirStmt::QuantumArith { op, lhs_reg, rhs_reg, width, controls } => MirStmt::QuantumArith {
+                    op,
+                    lhs_reg: map_reg(&lhs_reg),
+                    rhs_reg: map_reg(&rhs_reg),
+                    width,
+                    controls: controls.into_iter().map(map_wire).collect(),
+                },
+                MirStmt::QuantumIf {
+                    op,
+                    lhs_reg,
+                    rhs_reg,
+                    rhs_const,
+                    width,
+                    controls,
+                    then_body,
+                    else_body,
+                } => MirStmt::QuantumIf {
+                    op,
+                    lhs_reg: map_reg(&lhs_reg),
+                    rhs_reg: rhs_reg.map(|r| map_reg(&r)),
+                    rhs_const,
+                    width,
+                    controls: controls.into_iter().map(map_wire).collect(),
+                    then_body: apply_rename(then_body, rm),
+                    else_body: apply_rename(else_body, rm),
+                },
+                MirStmt::Measure { qubit, dst_var } => MirStmt::Measure {
+                    qubit: map_wire(qubit),
+                    dst_var,
+                },
+                MirStmt::Reset { qubit } => MirStmt::Reset {
+                    qubit: map_wire(qubit),
+                },
+                MirStmt::ClassicalIf { cond_var, then_body, else_body } => MirStmt::ClassicalIf {
+                    cond_var,
+                    then_body: apply_rename(then_body, rm),
+                    else_body: apply_rename(else_body, rm),
+                },
+                MirStmt::While { cond_var, body } => MirStmt::While {
+                    cond_var,
+                    body: apply_rename(body, rm),
+                },
+            })
+            .collect()
+    }
+    apply_rename(stmts, &rename_map)
 }
 
 fn stmt_references_var(stmt: &Stmt, var: &str) -> bool {
@@ -1120,6 +1551,32 @@ fn stmt_references_var(stmt: &Stmt, var: &str) -> bool {
                 || body.stmts.iter().any(|s| stmt_references_var(s, var))
         }
         Stmt::Return { value, .. } => value.as_ref().map(|e| expr_references_var(e, var)).unwrap_or(false),
+        Stmt::MultiDecl { names, init, .. } => {
+            names.iter().any(|n| n == var) || expr_references_var(init, var)
+        }
+        Stmt::MultiAssign { targets, value, .. } => {
+            targets.iter().any(|t| expr_references_var(t, var)) || expr_references_var(value, var)
+        }
+        Stmt::DeferCall { call, .. } => expr_references_var(call, var),
+        Stmt::Switch {
+            tag,
+            cases,
+            default_block,
+            ..
+        } => {
+            tag.as_ref().map(|e| expr_references_var(e, var)).unwrap_or(false)
+                || cases.iter().any(|c| {
+                    c.values.iter().any(|v| expr_references_var(v, var))
+                        || c.body.iter().any(|s| stmt_references_var(s, var))
+                })
+                || default_block
+                    .as_ref()
+                    .map(|bs| bs.iter().any(|s| stmt_references_var(s, var)))
+                    .unwrap_or(false)
+        }
+        Stmt::ForRange { iter, body, .. } => {
+            expr_references_var(iter, var) || body.stmts.iter().any(|s| stmt_references_var(s, var))
+        }
         Stmt::Break(_) | Stmt::Continue(_) => false,
         Stmt::Block(b) => b.stmts.iter().any(|s| stmt_references_var(s, var)),
         Stmt::Expr { expr, .. } => expr_references_var(expr, var),

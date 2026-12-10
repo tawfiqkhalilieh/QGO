@@ -351,7 +351,7 @@ fn format_gate_label(
     };
     let mut all_args: Vec<String> = controls.iter().map(|w| w.to_string()).collect();
     all_args.extend(targets.iter().map(|w| w.to_string()));
-    if controls.len() > 2 || (controls.len() >= 1 && !matches!(kind, MirGateKind::X | MirGateKind::Phase(_))) {
+    if controls.len() > 2 || (!controls.is_empty() && !matches!(kind, MirGateKind::X | MirGateKind::Phase(_))) {
         let cs: Vec<String> = controls.iter().map(|w| w.to_string()).collect();
         let ts: Vec<String> = targets.iter().map(|w| w.to_string()).collect();
         format!("ctrl({}) {}({})", cs.join(","), gname, ts.join(","))
@@ -1227,4 +1227,259 @@ fn lzw_encode_frame(pixels: &[u8], out: &mut Vec<u8>) {
         out.extend_from_slice(chunk);
     }
     out.push(0x00); // Sub-block terminator
+}
+
+/// Renders a publication-quality standalone SVG quantum circuit diagram for `func`.
+pub fn render_circuit_svg(func: &MirFunc) -> String {
+    let flat = qgo_opt::flatten_conjugates(&func.body);
+    let mut wires: Vec<QubitWire> = Vec::new();
+    let mut add_wire = |w: &QubitWire| {
+        if !wires.contains(w) {
+            wires.push(w.clone());
+        }
+    };
+    for p in &func.params {
+        if p.is_quantum {
+            for b in 0..p.width.max(1) {
+                add_wire(&QubitWire::new(p.name.clone(), b));
+            }
+        }
+    }
+    for s in &flat {
+        match s {
+            MirStmt::QAlloc { reg, size, .. } => {
+                for b in 0..(*size).max(1) {
+                    add_wire(&QubitWire::new(reg.clone(), b));
+                }
+            }
+            MirStmt::Gate { controls, targets, .. } => {
+                for c in controls {
+                    add_wire(c);
+                }
+                for t in targets {
+                    add_wire(t);
+                }
+            }
+            MirStmt::Measure { qubit, .. } | MirStmt::Reset { qubit } => add_wire(qubit),
+            _ => {}
+        }
+    }
+    if wires.is_empty() {
+        wires.push(QubitWire::new("q", 0));
+    }
+
+    let wire_idx = |w: &QubitWire| wires.iter().position(|x| x == w).unwrap_or(0);
+    let mut cols: Vec<&MirStmt> = Vec::new();
+    for s in &flat {
+        if matches!(
+            s,
+            MirStmt::Gate { .. } | MirStmt::Measure { .. } | MirStmt::Reset { .. }
+        ) {
+            cols.push(s);
+        }
+    }
+
+    let left_pad = 96usize;
+    let col_step = 56usize;
+    let row_step = 44usize;
+    let top_pad = 48usize;
+    let width = left_pad + cols.len().max(1) * col_step + 48;
+    let height = top_pad + wires.len() * row_step + 24;
+
+    let mut svg = String::new();
+    svg.push_str(&format!(
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{}\" height=\"{}\" viewBox=\"0 0 {} {}\">\n",
+        width, height, width, height
+    ));
+    svg.push_str("<rect width=\"100%\" height=\"100%\" fill=\"#0f172a\"/>\n");
+    svg.push_str(&format!(
+        "<text x=\"16\" y=\"26\" fill=\"#e2e8f0\" font-family=\"monospace\" font-size=\"15\" font-weight=\"bold\">QGo Circuit: {} ({})</text>\n",
+        func.name, func.purity
+    ));
+
+    // Horizontal wires & labels
+    for (r, w) in wires.iter().enumerate() {
+        let y = top_pad + r * row_step + row_step / 2;
+        svg.push_str(&format!(
+            "<text x=\"14\" y=\"{}\" fill=\"#94a3b8\" font-family=\"monospace\" font-size=\"12\">{}</text>\n",
+            y + 4,
+            w
+        ));
+        svg.push_str(&format!(
+            "<line x1=\"{}\" y1=\"{}\" x2=\"{}\" y2=\"{}\" stroke=\"#475569\" stroke-width=\"2\"/>\n",
+            left_pad - 10,
+            y,
+            width - 20,
+            y
+        ));
+    }
+
+    // Gate columns
+    for (c, stmt) in cols.iter().enumerate() {
+        let cx = left_pad + c * col_step + col_step / 2;
+        match stmt {
+            MirStmt::Gate {
+                kind,
+                controls,
+                targets,
+            } => {
+                let mut rows: Vec<usize> = controls.iter().map(&wire_idx).collect();
+                rows.extend(targets.iter().map(&wire_idx));
+                if rows.len() >= 2 {
+                    let min_r = *rows.iter().min().unwrap();
+                    let max_r = *rows.iter().max().unwrap();
+                    let y1 = top_pad + min_r * row_step + row_step / 2;
+                    let y2 = top_pad + max_r * row_step + row_step / 2;
+                    svg.push_str(&format!(
+                        "<line x1=\"{}\" y1=\"{}\" x2=\"{}\" y2=\"{}\" stroke=\"#38bdf8\" stroke-width=\"2\"/>\n",
+                        cx, y1, cx, y2
+                    ));
+                }
+                for ctrl in controls {
+                    let cy = top_pad + wire_idx(ctrl) * row_step + row_step / 2;
+                    svg.push_str(&format!(
+                        "<circle cx=\"{}\" cy=\"{}\" r=\"5\" fill=\"#38bdf8\"/>\n",
+                        cx, cy
+                    ));
+                }
+                if *kind == MirGateKind::Swap && targets.len() == 2 {
+                    for t in targets {
+                        let ty = top_pad + wire_idx(t) * row_step + row_step / 2;
+                        svg.push_str(&format!(
+                            "<line x1=\"{}\" y1=\"{}\" x2=\"{}\" y2=\"{}\" stroke=\"#f472b6\" stroke-width=\"2\"/>\n",
+                            cx - 6, ty - 6, cx + 6, ty + 6
+                        ));
+                        svg.push_str(&format!(
+                            "<line x1=\"{}\" y1=\"{}\" x2=\"{}\" y2=\"{}\" stroke=\"#f472b6\" stroke-width=\"2\"/>\n",
+                            cx - 6, ty + 6, cx + 6, ty - 6
+                        ));
+                    }
+                } else if *kind == MirGateKind::X && !controls.is_empty() {
+                    for t in targets {
+                        let ty = top_pad + wire_idx(t) * row_step + row_step / 2;
+                        svg.push_str(&format!(
+                            "<circle cx=\"{}\" cy=\"{}\" r=\"11\" fill=\"#0f172a\" stroke=\"#38bdf8\" stroke-width=\"2\"/>\n",
+                            cx, ty
+                        ));
+                        svg.push_str(&format!(
+                            "<line x1=\"{}\" y1=\"{}\" x2=\"{}\" y2=\"{}\" stroke=\"#38bdf8\" stroke-width=\"2\"/>\n",
+                            cx - 7, ty, cx + 7, ty
+                        ));
+                        svg.push_str(&format!(
+                            "<line x1=\"{}\" y1=\"{}\" x2=\"{}\" y2=\"{}\" stroke=\"#38bdf8\" stroke-width=\"2\"/>\n",
+                            cx, ty - 7, cx, ty + 7
+                        ));
+                    }
+                } else {
+                    let label = match kind {
+                        MirGateKind::X => "X".into(),
+                        MirGateKind::Y => "Y".into(),
+                        MirGateKind::Z => "Z".into(),
+                        MirGateKind::H => "H".into(),
+                        MirGateKind::S => "S".into(),
+                        MirGateKind::Sdg => "S†".into(),
+                        MirGateKind::T => "T".into(),
+                        MirGateKind::Tdg => "T†".into(),
+                        MirGateKind::Rx(a) => format!("Rx({:.1})", a),
+                        MirGateKind::Ry(a) => format!("Ry({:.1})", a),
+                        MirGateKind::Rz(a) => format!("Rz({:.1})", a),
+                        MirGateKind::Phase(a) => format!("P({:.1})", a),
+                        MirGateKind::Swap => "SW".into(),
+                    };
+                    for t in targets {
+                        let ty = top_pad + wire_idx(t) * row_step + row_step / 2;
+                        let box_w = if label.len() > 3 { 46 } else { 28 };
+                        svg.push_str(&format!(
+                            "<rect x=\"{}\" y=\"{}\" width=\"{}\" height=\"26\" rx=\"4\" fill=\"#1e293b\" stroke=\"#818cf8\" stroke-width=\"1.8\"/>\n",
+                            cx - box_w / 2,
+                            ty - 13,
+                            box_w
+                        ));
+                        svg.push_str(&format!(
+                            "<text x=\"{}\" y=\"{}\" text-anchor=\"middle\" fill=\"#f8fafc\" font-family=\"monospace\" font-size=\"11\">{}</text>\n",
+                            cx,
+                            ty + 4,
+                            label
+                        ));
+                    }
+                }
+            }
+            MirStmt::Measure { qubit, .. } => {
+                let ty = top_pad + wire_idx(qubit) * row_step + row_step / 2;
+                svg.push_str(&format!(
+                    "<rect x=\"{}\" y=\"{}\" width=\"28\" height=\"26\" rx=\"4\" fill=\"#312e81\" stroke=\"#facc15\" stroke-width=\"1.8\"/>\n",
+                    cx - 14, ty - 13
+                ));
+                svg.push_str(&format!(
+                    "<text x=\"{}\" y=\"{}\" text-anchor=\"middle\" fill=\"#fef08a\" font-family=\"monospace\" font-size=\"11\">M</text>\n",
+                    cx, ty + 4
+                ));
+            }
+            MirStmt::Reset { qubit } => {
+                let ty = top_pad + wire_idx(qubit) * row_step + row_step / 2;
+                svg.push_str(&format!(
+                    "<rect x=\"{}\" y=\"{}\" width=\"28\" height=\"26\" rx=\"4\" fill=\"#1e293b\" stroke=\"#34d399\" stroke-width=\"1.8\"/>\n",
+                    cx - 14, ty - 13
+                ));
+                svg.push_str(&format!(
+                    "<text x=\"{}\" y=\"{}\" text-anchor=\"middle\" fill=\"#6ee7b7\" font-family=\"monospace\" font-size=\"10\">|0⟩</text>\n",
+                    cx, ty + 4
+                ));
+            }
+            _ => {}
+        }
+    }
+
+    svg.push_str("</svg>\n");
+    svg
+}
+
+/// Formats a step-by-step interactive quantum debugger trace showing per-qubit Bloch vectors,
+/// entanglement purity `Tr(rho_q^2)`, `P(|1>)`, and ancilla uncomputation status (`qgo debug`).
+pub fn format_debug_trace(func: &MirFunc) -> String {
+    let trace = trace_func_memory(func, 128);
+    let mut out = String::new();
+    out.push_str(&format!(
+        "=== QGo Quantum Step Debugger: `{}` ({}) ===\n",
+        trace.func_name, trace.purity_label
+    ));
+    for snap in &trace.snapshots {
+        out.push_str(&format!(
+            "\n[Step {:02}/{:02}] {} | {}\n",
+            snap.step_idx,
+            snap.total_steps,
+            snap.op_label,
+            snap.stage.banner_text()
+        ));
+        for slot in &snap.wires {
+            let role = if slot.is_ancilla {
+                if slot.is_freed {
+                    "anc(FREED)"
+                } else if slot.prob_one > 1e-9 || slot.purity < 0.999 {
+                    "anc(DIRTY)"
+                } else {
+                    "anc(|0>)  "
+                }
+            } else {
+                "data      "
+            };
+            let ent = if slot.purity < 0.999 {
+                "ENTANGLED"
+            } else {
+                "separable"
+            };
+            out.push_str(&format!(
+                "  {:<12} [{}] P(|1>)={:.4}  Bloch=({:+.3},{:+.3},{:+.3})  Tr(rho^2)={:.4} ({})\n",
+                slot.wire.to_string(),
+                role,
+                slot.prob_one,
+                slot.bloch_x,
+                slot.bloch_y,
+                slot.bloch_z,
+                slot.purity,
+                ent
+            ));
+        }
+    }
+    out
 }

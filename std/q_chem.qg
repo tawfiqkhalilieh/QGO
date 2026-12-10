@@ -1,0 +1,40 @@
+package qchem
+
+// Pauli-ZZ interaction gate: exp(-i * theta/2 * Z_0 Z_1)
+func PauliZZ(q0 qubit, q1 qubit, theta float64) unitary {
+    CX(q0, q1)
+    Rz(theta, q1)
+    CX(q0, q1)
+}
+
+// Pauli-XX interaction gate: exp(-i * theta/2 * X_0 X_1)
+func PauliXX(q0 qubit, q1 qubit, theta float64) unitary {
+    H(q0)
+    H(q1)
+    PauliZZ(q0, q1, theta)
+    H(q0)
+    H(q1)
+}
+
+// Pauli-YY interaction gate: exp(-i * theta/2 * Y_0 Y_1)
+func PauliYY(q0 qubit, q1 qubit, theta float64) unitary {
+    Sdg(q0)
+    Sdg(q1)
+    H(q0)
+    H(q1)
+    PauliZZ(q0, q1, theta)
+    H(q0)
+    H(q1)
+    S(q0)
+    S(q1)
+}
+
+// Generic N-qubit hardware-efficient ansatz layer for VQE / QAOA.
+func HardwareEfficientLayer[const N int](reg qreg[N], theta float64) unitary {
+    for i := 0; i < N; i++ {
+        Ry(theta, reg[i])
+    }
+    for i := 0; i < N - 1; i++ {
+        CX(reg[i], reg[i + 1])
+    }
+}

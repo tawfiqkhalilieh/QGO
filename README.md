@@ -1,6 +1,39 @@
 # QGo (`.qg`) — High-Level Statically-Typed Quantum Programming Language
 
-QGo is a Go-inspired, statically-typed, self-hosting quantum programming language implemented in Rust. It enforces quantum physics invariants at compile time (No-Cloning disjoint aliasing, No-Leaked-Ancilla, Linear Type Ownership, `qfree` / `unitary` / `hybrid` purity hierarchy, and automatic `defer adj` ancilla uncomputation) and compiles ahead-of-time to **OpenQASM 3.0**, **QIR (LLVM IR)**, **HUGR**, and **Native Executables** (`--target=rs` / `--target=native`).
+QGo is a Go-inspired, statically-typed, self-hosting quantum programming language implemented in Rust with **zero external Cargo dependencies**. It enforces quantum physics invariants at compile time (No-Cloning disjoint aliasing, branch-sensitive No-Leaked-Ancilla, Linear Type Ownership, active conjugation mutation guards, `qfree` / `unitary` / `hybrid` purity hierarchy, and automatic `defer adj` ancilla uncomputation) and compiles ahead-of-time to **OpenQASM 3.0 & 2.0**, **QIR (LLVM IR Base & Adaptive Profiles)**, **Quantinuum HUGR v1**, and **Native Executables** (`--target=rs` / `--target=native`).
+
+---
+
+## Installation
+
+Install `qgo` and its standard library (`std/*.qg`) into `~/.qgo` (or `%USERPROFILE%\.qgo` on Windows) and automatically add `qgo` to your `PATH` (no `sudo`/Administrator privileges required):
+
+### Linux & macOS
+```bash
+curl -fsSL https://raw.githubusercontent.com/tawfiqkhalilieh/QGO/main/scripts/install.sh | sh
+```
+Or from a local checkout:
+```bash
+./scripts/install.sh
+```
+Reload your shell (or open a new terminal) and verify:
+```bash
+. "$HOME/.qgo/env"
+qgo --version
+```
+
+### Windows (PowerShell)
+```powershell
+irm https://raw.githubusercontent.com/tawfiqkhalilieh/QGO/main/scripts/install.ps1 | iex
+```
+Or from a local checkout:
+```powershell
+.\scripts\install.ps1
+```
+
+### Uninstalling
+- **Linux / macOS**: `./scripts/uninstall.sh` (or `curl -fsSL https://raw.githubusercontent.com/tawfiqkhalilieh/QGO/main/scripts/uninstall.sh | sh`)
+- **Windows (PowerShell)**: `.\scripts\uninstall.ps1`
 
 ---
 
@@ -24,21 +57,24 @@ QGo is a Go-inspired, statically-typed, self-hosting quantum programming languag
 
 ---
 
-## Workspace Architecture
+## Workspace Architecture (13 Crates, Zero External Dependencies)
 
-- `crates/qgo_span` — Source spans, file IDs, string interning, and Ariadne-style rich terminal diagnostics.
-- `crates/qgo_lexer` — Tokenizer with Go Automatic Semicolon Insertion (ASI).
-- `crates/qgo_syntax` — Lossless CST/AST nodes, recursive-descent + Pratt expression parser, and `qgo fmt` canonical source formatter.
-- `crates/qgo_hir` — Name resolution, type inference, purity hierarchy checker (`qfree` < `unitary` < `hybrid`), Disjoint Aliasing, No-Leaked-Ancilla, Linear Move, and static index bounds checking.
-- `crates/qgo_mir` — Mid-Level Quantum IR (`MirStmt::Conjugate`, structural `adj` inversion, Pass 3.2 `ctrl`-conjugation theorem $\text{ctrl}_c(U V U^\dagger) = U (\text{ctrl}_c V) U^\dagger$, and compile-time loop unrolling).
-- `crates/qgo_opt` — Reversible arithmetic synthesis (`--synth-mode=width` Cuccaro ripple-carry adder & `--synth-mode=depth` Draper QFT adder), quantum conditional lowering, rotation merging, commutation-aware gate cancellation, **Pass 4.5 Physical Ancilla Pool Recycling (`recycle_ancillas`)**, and resource estimation.
-- `crates/qgo_codegen_qasm` — OpenQASM 3.0 backend.
-- `crates/qgo_codegen_qir` — QIR (LLVM IR Base/Adaptive Profile), HUGR JSON, and AOT Rust/Native codegen (`emit_rust_aot`).
-- `crates/qgo_sim` — Built-in `StatevectorSim` ($2^N$ complex statevector with physical qubit pool recycling), `StabilizerSim` ($O(N^2)$ Aaronson-Gottesman CHP stabilizer tableau), `ClassicalHeapGC` (Tri-Color Mark-and-Sweep classical tracing garbage collector), `QGoVM` (hybrid classical-quantum virtual machine), and `qgo_sim::viz` (animated GIF89a quantum memory tracer).
-- `crates/qgo_lsp` — Language Server Protocol diagnostic publisher.
-- `crates/qgo_driver` — End-to-end compiler driver and `qgo` CLI (`build`, `run`, `test`, `estimate`, `viz`, `fmt`, `lsp`).
-- `std/` — Verified standard library of 13 quantum algorithms & memory benchmarks (`qft.qg`, `arith.qg`, `grover.qg`, `deutsch_jozsa.qg`, `bernstein_vazirani.qg`, `simon.qg`, `phase_est.qg`, `shor.qg`, `teleport.qg`, `qec.qg`, `vqe_qaoa.qg`, `quantum_walk.qg`, `memory_gc.qg`).
+- `crates/qgo_span` — Source spans, file IDs, string interning, JSON/ANSI-colored Ariadne-style terminal diagnostics with fix suggestions.
+- `crates/qgo_lexer` — Tokenizer with Go Automatic Semicolon Insertion (ASI), comment/trivia preservation, octal/hex/binary/Unicode literals & escapes.
+- `crates/qgo_syntax` — AST nodes (const/type generics, methods, interfaces, type aliases, closures, `switch`, `for range`, `map`, tuples, negative controls), recursive-descent + Pratt parser, and comment-preserving idempotent `qgo fmt`.
+- `crates/qgo_pkg` — Package manifest (`qgo.toml`), multi-file package loading, recursive transitive import resolver with cycle detection (`E0501`), missing-package errors (`E0502`), Go-style exported visibility enforcement (`E0503`), and FNV-1a build fingerprinting.
+- `crates/qgo_hir` — Lexical scope stack, full static type checking (`E0309`–`E0314`), const-generic & higher-order oracle monomorphization, purity hierarchy checker (`qfree` < `unitary` < `hybrid`), Disjoint Aliasing (`E0400`), branch-sensitive No-Leaked-Ancilla (`E0401`), Linear Move (`E0402`), active conjugation guard (`E0404`), and transitive linear struct tracking.
+- `crates/qgo_mir` — Mid-Level Quantum IR (`MirStmt::Conjugate`, structural `adj` inversion, Pass 3.2 `ctrl`-conjugation theorem, loop unrolling) AND Unified Hybrid Quantum-Classical SSA CFG IR (`qgo_mir::hybrid`).
+- `crates/qgo_opt` — Polynomial-time $O(n)$ quantum comparators, modular adders, multipliers, Cuccaro & Draper adders, multi-control V-chain decomposition, exact 7-T Clifford+T synthesis, commutation-aware peephole & rotation fusion, CFG-aware Pass 4.5 Physical Ancilla Pool Recycling, DAG critical-path resource estimator, and fault-tolerant surface-code estimator.
+- `crates/qgo_transpile` — Hardware topology models (`linear`, `grid`, `all-to-all`), native gate basis translation, and SABRE lookahead SWAP router.
+- `crates/qgo_codegen_qasm` — OpenQASM 3.0 & OpenQASM 2.0 emitters.
+- `crates/qgo_codegen_qir` — LLVM 17+/23 opaque-`ptr` QIR Base & Adaptive Profile emitters (validated via `llvm-as`), genuine Quantinuum HUGR v1 linear dataflow graph emitter, and AOT Rust/Native codegen (`emit_rust_aot`) with real RAII Tri-Color Mark-and-Sweep GC.
+- `crates/qgo_sim` — `StatevectorSim` (seeded `Xoshiro256++` Born-rule shots & Pauli expectation values), bit-packed `StabilizerSim` (512+ qubits), `DensityMatrixSim` & Monte-Carlo `NoiseModel`, `MpsSim` tensor-network simulator (60+ qubits), `HybridExecutor` (direct SSA CFG execution), `ClassicalHeapGC` (Dijkstra tri-color write barriers), `QGoVM`, and `qgo_sim::viz` (GIF89a, SVG circuit diagrams, and step-by-step Bloch/purity debugger).
+- `crates/qgo_lsp` — Full JSON-RPC 2.0 Language Server (`--stdio`) with live diagnostics, hover with static quantum resource counts, go-to-definition, completion, `E0401` quick-fix code actions, document symbols, and formatting.
+- `crates/qgo_driver` — End-to-end compiler driver, pluggable `QpuProvider` adapters, and `qgo` CLI (`init`, `check`, `build`, `run`, `test`, `estimate`, `debug`, `doc`, `viz`, `fmt`, `lsp`).
+- `std/` — 20 verified standard library modules: 13 algorithm & memory benchmarks + reusable classical & generic quantum packages (`math.qg`, `slices.qg`, `testing.qg`, `q_qft.qg`, `q_grover.qg`, `q_arith.qg`, `q_chem.qg`).
 - `selfhost/qgo_compiler.qg` — Self-hosting QGo compiler written in QGo itself, verified via a 3-stage bootstrap fixed point (`Stage 0 -> Stage 1 -> Stage 2 == Stage 3`).
+- `editors/vscode/` — VS Code TextMate syntax grammar & language configuration.
 
 ---
 

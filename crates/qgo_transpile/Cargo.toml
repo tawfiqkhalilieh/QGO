@@ -1,0 +1,10 @@
+[package]
+name = "qgo_transpile"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[dependencies]
+qgo_mir = { path = "../qgo_mir" }
+qgo_opt = { path = "../qgo_opt" }

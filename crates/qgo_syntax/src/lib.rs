@@ -1,13 +1,15 @@
 //! `qgo_syntax`: Typed AST, recursive-descent + Pratt expression parser, and code formatter.
 
-use qgo_lexer::{lex, Token, TokenKind};
+use qgo_lexer::{lex_with_trivia, Token, TokenKind, Trivia};
 use qgo_span::{Diagnostic, FileId, Span};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SourceFile {
     pub package: String,
     pub imports: Vec<String>,
+    pub import_aliases: Vec<(String, String)>,
     pub items: Vec<TopLevelDecl>,
+    pub comments: Vec<Trivia>,
     pub span: Span,
 }
 
@@ -16,6 +18,37 @@ pub enum TopLevelDecl {
     Func(FuncDecl),
     Struct(StructDecl),
     Const(ConstDecl),
+    TypeAlias(TypeAliasDecl),
+    Interface(InterfaceDecl),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GenericParam {
+    pub name: String,
+    pub is_const: bool,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TypeAliasDecl {
+    pub name: String,
+    pub target: TypeExpr,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InterfaceMethod {
+    pub name: String,
+    pub params: Vec<TypeExpr>,
+    pub ret_ty: Option<TypeExpr>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InterfaceDecl {
+    pub name: String,
+    pub methods: Vec<InterfaceMethod>,
+    pub span: Span,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -41,6 +74,8 @@ impl std::fmt::Display for PurityMod {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FuncDecl {
     pub name: String,
+    pub receiver: Option<Param>,
+    pub type_params: Vec<GenericParam>,
     pub params: Vec<Param>,
     pub purity: PurityMod,
     pub ret_ty: Option<TypeExpr>,
@@ -74,6 +109,7 @@ pub struct ConstDecl {
 pub enum ConstExpr {
     Int(usize),
     Ident(String),
+    BinOp(BinOp, Box<ConstExpr>, Box<ConstExpr>),
 }
 
 impl ConstExpr {
@@ -81,6 +117,19 @@ impl ConstExpr {
         match self {
             ConstExpr::Int(n) => Some(*n),
             ConstExpr::Ident(name) => consts.get(name).copied(),
+            ConstExpr::BinOp(op, lhs, rhs) => {
+                let l = lhs.resolve_static(consts)?;
+                let r = rhs.resolve_static(consts)?;
+                match op {
+                    BinOp::Add => Some(l.saturating_add(r)),
+                    BinOp::Sub => Some(l.saturating_sub(r)),
+                    BinOp::Mul => Some(l.saturating_mul(r)),
+                    BinOp::Div => if r != 0 { Some(l / r) } else { None },
+                    BinOp::Shl => Some(l.wrapping_shl(r as u32)),
+                    BinOp::Shr => Some(l.wrapping_shr(r as u32)),
+                    _ => None,
+                }
+            }
         }
     }
 }
@@ -90,6 +139,7 @@ impl std::fmt::Display for ConstExpr {
         match self {
             ConstExpr::Int(n) => write!(f, "{}", n),
             ConstExpr::Ident(s) => write!(f, "{}", s),
+            ConstExpr::BinOp(op, l, r) => write!(f, "({} {} {})", l, op, r),
         }
     }
 }
@@ -99,12 +149,25 @@ pub enum TypeExpr {
     // Classical value types (Copyable)
     Bool,
     Int,
+    Int32,
     Int64,
     Uint,
+    Uint64,
+    Byte,
+    Rune,
+    Float32,
     Float64,
+    Complex128,
     StringTy,
     Array(ConstExpr, Box<TypeExpr>),
     Slice(Box<TypeExpr>),
+    Map(Box<TypeExpr>, Box<TypeExpr>),
+    Tuple(Vec<TypeExpr>),
+    Func {
+        params: Vec<TypeExpr>,
+        purity: PurityMod,
+        ret_ty: Option<Box<TypeExpr>>,
+    },
     Named(String),
 
     // Quantum linear types (Non-copyable / Move & Mutate-In-Place Only)
@@ -119,6 +182,7 @@ impl TypeExpr {
         match self {
             TypeExpr::Qubit | TypeExpr::QReg(_) | TypeExpr::QInt(_) | TypeExpr::QFixed(_, _) => true,
             TypeExpr::Array(_, inner) | TypeExpr::Slice(inner) => inner.is_quantum(),
+            TypeExpr::Tuple(ts) => ts.iter().any(|t| t.is_quantum()),
             _ => false,
         }
     }
@@ -129,12 +193,33 @@ impl std::fmt::Display for TypeExpr {
         match self {
             TypeExpr::Bool => write!(f, "bool"),
             TypeExpr::Int => write!(f, "int"),
+            TypeExpr::Int32 => write!(f, "int32"),
             TypeExpr::Int64 => write!(f, "int64"),
             TypeExpr::Uint => write!(f, "uint"),
+            TypeExpr::Uint64 => write!(f, "uint64"),
+            TypeExpr::Byte => write!(f, "byte"),
+            TypeExpr::Rune => write!(f, "rune"),
+            TypeExpr::Float32 => write!(f, "float32"),
             TypeExpr::Float64 => write!(f, "float64"),
+            TypeExpr::Complex128 => write!(f, "complex128"),
             TypeExpr::StringTy => write!(f, "string"),
             TypeExpr::Array(n, inner) => write!(f, "[{}]{}", n, inner),
             TypeExpr::Slice(inner) => write!(f, "[]{}", inner),
+            TypeExpr::Map(k, v) => write!(f, "map[{}]{}", k, v),
+            TypeExpr::Tuple(ts) => {
+                let parts: Vec<String> = ts.iter().map(|t| t.to_string()).collect();
+                write!(f, "({})", parts.join(", "))
+            }
+            TypeExpr::Func { params, purity, ret_ty } => {
+                let ps: Vec<String> = params.iter().map(|t| t.to_string()).collect();
+                let pstr = match purity {
+                    PurityMod::Hybrid => String::new(),
+                    PurityMod::Unitary => " unitary".to_owned(),
+                    PurityMod::QFree => " qfree".to_owned(),
+                };
+                let rstr = ret_ty.as_ref().map(|r| format!(" {}", r)).unwrap_or_default();
+                write!(f, "func({}){}{}", ps.join(", "), pstr, rstr)
+            }
             TypeExpr::Named(s) => write!(f, "{}", s),
             TypeExpr::Qubit => write!(f, "qubit"),
             TypeExpr::QReg(n) => write!(f, "qreg[{}]", n),
@@ -157,11 +242,24 @@ pub enum ModKind {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SwitchCase {
+    pub values: Vec<Expr>,
+    pub body: Vec<Stmt>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Stmt {
     /// `name := init` or `var name: ty = init`
     Decl {
         name: String,
         ty: Option<TypeExpr>,
+        init: Expr,
+        span: Span,
+    },
+    /// `a, b := expr`
+    MultiDecl {
+        names: Vec<String>,
         init: Expr,
         span: Span,
     },
@@ -171,10 +269,21 @@ pub enum Stmt {
         value: Expr,
         span: Span,
     },
+    /// `a, b = expr`
+    MultiAssign {
+        targets: Vec<Expr>,
+        value: Expr,
+        span: Span,
+    },
     /// `defer adj CallExpr [-> target]`
     DeferAdj {
         call: Expr,
         target: Option<String>,
+        span: Span,
+    },
+    /// Classical `defer CallExpr` (runs LIFO at exit of hybrid function)
+    DeferCall {
+        call: Expr,
         span: Span,
     },
     /// `adj Stmt` or `ctrl(c1, c2, ...) Stmt`
@@ -190,11 +299,26 @@ pub enum Stmt {
         else_block: Option<Block>,
         span: Span,
     },
+    /// `switch [tag] { case v1, v2: ... default: ... }`
+    Switch {
+        tag: Option<Expr>,
+        cases: Vec<SwitchCase>,
+        default_block: Option<Vec<Stmt>>,
+        span: Span,
+    },
     /// `for [cond] { body }` or `for init; cond; post { body }`
     For {
         init: Option<Box<Stmt>>,
         cond: Option<Expr>,
         post: Option<Box<Stmt>>,
+        body: Block,
+        span: Span,
+    },
+    /// `for k [, v] := range iter { body }`
+    ForRange {
+        key: String,
+        val: Option<String>,
+        iter: Expr,
         body: Block,
         span: Span,
     },
@@ -215,11 +339,16 @@ impl Stmt {
     pub fn span(&self) -> Span {
         match self {
             Stmt::Decl { span, .. }
+            | Stmt::MultiDecl { span, .. }
             | Stmt::Assign { span, .. }
+            | Stmt::MultiAssign { span, .. }
             | Stmt::DeferAdj { span, .. }
+            | Stmt::DeferCall { span, .. }
             | Stmt::QuantumMod { span, .. }
             | Stmt::If { span, .. }
+            | Stmt::Switch { span, .. }
             | Stmt::For { span, .. }
+            | Stmt::ForRange { span, .. }
             | Stmt::Return { span, .. }
             | Stmt::Break(span)
             | Stmt::Continue(span)
@@ -281,6 +410,13 @@ impl std::fmt::Display for BinOp {
 pub enum UnOp {
     Neg,
     Not,
+    BitNot,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GenericArg {
+    Const(ConstExpr),
+    Type(TypeExpr),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -290,6 +426,7 @@ pub enum Expr {
     FloatLit(String, Span),
     BoolLit(bool, Span),
     StringLit(String, Span),
+    NilLit(Span),
     /// `StructName{ field1: val1, field2: val2 }`
     StructLit {
         name: String,
@@ -300,6 +437,26 @@ pub enum Expr {
     SliceLit {
         elem_ty: TypeExpr,
         elems: Vec<Expr>,
+        span: Span,
+    },
+    /// `map[KeyTy]ValTy{ k1: v1, ... }`
+    MapLit {
+        key_ty: TypeExpr,
+        val_ty: TypeExpr,
+        entries: Vec<(Expr, Expr)>,
+        span: Span,
+    },
+    /// Tuple value `(a, b)` for multi-return expressions
+    TupleLit {
+        elems: Vec<Expr>,
+        span: Span,
+    },
+    /// Anonymous function / closure literal `func(x int) int { ... }`
+    FuncLit {
+        params: Vec<Param>,
+        purity: PurityMod,
+        ret_ty: Option<TypeExpr>,
+        body: Block,
         span: Span,
     },
     /// `qalloc()` or `qalloc[N]()` or `qalloc[qint[N]]()`
@@ -316,6 +473,21 @@ pub enum Expr {
     /// Function or gate invocation `Name(args...)`
     Call {
         callee: String,
+        args: Vec<Expr>,
+        span: Span,
+    },
+    /// Generic function invocation `Name[4, int](args...)`
+    GenericCall {
+        callee: String,
+        type_args: Vec<GenericArg>,
+        args: Vec<Expr>,
+        span: Span,
+    },
+    /// Method or package-qualified call `recv.Method(args...)` / `pkg.Func[N](args...)`
+    MethodCall {
+        receiver: Box<Expr>,
+        method: String,
+        type_args: Vec<GenericArg>,
         args: Vec<Expr>,
         span: Span,
     },
@@ -363,11 +535,17 @@ impl Expr {
             | Expr::FloatLit(_, s)
             | Expr::BoolLit(_, s)
             | Expr::StringLit(_, s)
+            | Expr::NilLit(s)
             | Expr::StructLit { span: s, .. }
             | Expr::SliceLit { span: s, .. }
+            | Expr::MapLit { span: s, .. }
+            | Expr::TupleLit { span: s, .. }
+            | Expr::FuncLit { span: s, .. }
             | Expr::QAlloc { span: s, .. }
             | Expr::Measure { span: s, .. }
             | Expr::Call { span: s, .. }
+            | Expr::GenericCall { span: s, .. }
+            | Expr::MethodCall { span: s, .. }
             | Expr::Index { span: s, .. }
             | Expr::Slice { span: s, .. }
             | Expr::Binary { span: s, .. }
@@ -380,9 +558,10 @@ impl Expr {
 
 /// Parses a QGo source string into an AST [`SourceFile`] and collects any diagnostics.
 pub fn parse_source(file: FileId, src: &str) -> (SourceFile, Vec<Diagnostic>) {
-    let (tokens, mut diags) = lex(file, src);
+    let (tokens, comments, mut diags) = lex_with_trivia(file, src);
     let mut parser = Parser::new(file, tokens);
-    let ast = parser.parse_file(&mut diags);
+    let mut ast = parser.parse_file(&mut diags);
+    ast.comments = comments;
     (ast, diags)
 }
 
@@ -486,14 +665,24 @@ impl Parser {
         }
 
         let mut imports = Vec::new();
+        let mut import_aliases = Vec::new();
         while matches!(self.peek_kind(), TokenKind::Import) {
             self.bump();
             if matches!(self.peek_kind(), TokenKind::LParen) {
                 self.bump();
                 self.eat_semis();
                 while !matches!(self.peek_kind(), TokenKind::RParen | TokenKind::Eof) {
+                    let alias = if let TokenKind::Ident(a) = self.peek_kind().clone() {
+                        self.bump();
+                        Some(a)
+                    } else {
+                        None
+                    };
                     if let TokenKind::StringLit(s) = self.peek_kind().clone() {
                         self.bump();
+                        if let Some(a) = alias {
+                            import_aliases.push((a, s.clone()));
+                        }
                         imports.push(s);
                     } else {
                         diags.push(Diagnostic::error(
@@ -509,17 +698,28 @@ impl Parser {
                     self.bump();
                 }
                 self.expect_semi(diags);
-            } else if let TokenKind::StringLit(s) = self.peek_kind().clone() {
-                self.bump();
-                imports.push(s);
-                self.expect_semi(diags);
             } else {
-                diags.push(Diagnostic::error(
-                    "E0203",
-                    "expected string literal or `(` after `import`",
-                    self.peek().span,
-                ));
-                self.bump();
+                let alias = if let TokenKind::Ident(a) = self.peek_kind().clone() {
+                    self.bump();
+                    Some(a)
+                } else {
+                    None
+                };
+                if let TokenKind::StringLit(s) = self.peek_kind().clone() {
+                    self.bump();
+                    if let Some(a) = alias {
+                        import_aliases.push((a, s.clone()));
+                    }
+                    imports.push(s);
+                    self.expect_semi(diags);
+                } else {
+                    diags.push(Diagnostic::error(
+                        "E0203",
+                        "expected string literal or `(` after `import`",
+                        self.peek().span,
+                    ));
+                    self.bump();
+                }
             }
         }
 
@@ -531,9 +731,10 @@ impl Parser {
             }
             match self.peek_kind() {
                 TokenKind::Func => items.push(TopLevelDecl::Func(self.parse_func_decl(diags))),
-                TokenKind::Struct | TokenKind::Type => {
+                TokenKind::Struct => {
                     items.push(TopLevelDecl::Struct(self.parse_struct_decl(diags)))
                 }
+                TokenKind::Type => items.push(self.parse_type_decl(diags)),
                 TokenKind::Const => items.push(TopLevelDecl::Const(self.parse_const_decl(diags))),
                 _ => {
                     diags.push(Diagnostic::error(
@@ -551,14 +752,224 @@ impl Parser {
         SourceFile {
             package,
             imports,
+            import_aliases,
             items,
+            comments: Vec::new(),
             span: start_span.merge(end_span),
         }
     }
 
+    fn parse_type_decl(&mut self, diags: &mut Vec<Diagnostic>) -> TopLevelDecl {
+        let start = self.bump().span; // `type`
+        let (name, _) = self.expect_ident(diags, "type name");
+        if matches!(self.peek_kind(), TokenKind::Eq) {
+            self.bump();
+            let target = self.parse_type(diags);
+            let end = self.peek().span;
+            self.expect_semi(diags);
+            return TopLevelDecl::TypeAlias(TypeAliasDecl {
+                name,
+                target,
+                span: start.merge(end),
+            });
+        }
+        if matches!(self.peek_kind(), TokenKind::Struct) {
+            self.bump();
+            return TopLevelDecl::Struct(self.parse_struct_body(name, start, diags));
+        }
+        if matches!(self.peek_kind(), TokenKind::Interface) {
+            self.bump();
+            if matches!(self.peek_kind(), TokenKind::LBrace) {
+                self.bump();
+            }
+            self.eat_semis();
+            let mut methods = Vec::new();
+            while !matches!(self.peek_kind(), TokenKind::RBrace | TokenKind::Eof) {
+                let (mname, mspan) = self.expect_ident(diags, "interface method");
+                let mut mparams = Vec::new();
+                if matches!(self.peek_kind(), TokenKind::LParen) {
+                    self.bump();
+                    while !matches!(self.peek_kind(), TokenKind::RParen | TokenKind::Eof) {
+                        // Support both `name Type` and bare `Type`
+                        if matches!(self.peek_kind(), TokenKind::Ident(_))
+                            && !matches!(self.peek_n_kind(1), TokenKind::Comma | TokenKind::RParen)
+                        {
+                            self.bump();
+                            if matches!(self.peek_kind(), TokenKind::Colon) {
+                                self.bump();
+                            }
+                        }
+                        mparams.push(self.parse_type(diags));
+                        if matches!(self.peek_kind(), TokenKind::Comma) {
+                            self.bump();
+                        } else {
+                            break;
+                        }
+                    }
+                    if matches!(self.peek_kind(), TokenKind::RParen) {
+                        self.bump();
+                    }
+                }
+                let mut ret_ty = None;
+                if matches!(self.peek_kind(), TokenKind::Arrow) {
+                    self.bump();
+                    ret_ty = Some(self.parse_type(diags));
+                } else if !matches!(self.peek_kind(), TokenKind::Semi | TokenKind::RBrace | TokenKind::Eof) {
+                    ret_ty = Some(self.parse_type(diags));
+                }
+                let end = self.peek().span;
+                methods.push(InterfaceMethod {
+                    name: mname,
+                    params: mparams,
+                    ret_ty,
+                    span: mspan.merge(end),
+                });
+                self.eat_semis();
+            }
+            let end = if matches!(self.peek_kind(), TokenKind::RBrace) {
+                self.bump().span
+            } else {
+                self.peek().span
+            };
+            return TopLevelDecl::Interface(InterfaceDecl {
+                name,
+                methods,
+                span: start.merge(end),
+            });
+        }
+        // Distinct named type alias `type MyInt int`
+        let target = self.parse_type(diags);
+        let end = self.peek().span;
+        self.expect_semi(diags);
+        TopLevelDecl::TypeAlias(TypeAliasDecl {
+            name,
+            target,
+            span: start.merge(end),
+        })
+    }
+
+    fn parse_generic_params(&mut self, diags: &mut Vec<Diagnostic>) -> Vec<GenericParam> {
+        let mut type_params = Vec::new();
+        if !matches!(self.peek_kind(), TokenKind::LBracket) {
+            return type_params;
+        }
+        self.bump(); // `[`
+        self.eat_semis();
+        while !matches!(self.peek_kind(), TokenKind::RBracket | TokenKind::Eof) {
+            let mut is_const = false;
+            if matches!(self.peek_kind(), TokenKind::Const) {
+                self.bump();
+                is_const = true;
+            }
+            let (gname, gspan) = self.expect_ident(diags, "generic parameter");
+            if matches!(self.peek_kind(), TokenKind::Colon) {
+                self.bump();
+            }
+            // Optional constraint / const type (`int`, `uint`, `any`, or interface ident)
+            if !matches!(self.peek_kind(), TokenKind::Comma | TokenKind::RBracket | TokenKind::Eof) {
+                if matches!(self.peek_kind(), TokenKind::Int | TokenKind::Uint | TokenKind::Int64) {
+                    is_const = true;
+                    self.bump();
+                } else {
+                    let _ = self.parse_type(diags);
+                }
+            }
+            type_params.push(GenericParam {
+                name: gname,
+                is_const,
+                span: gspan,
+            });
+            if matches!(self.peek_kind(), TokenKind::Comma) {
+                self.bump();
+                self.eat_semis();
+            } else {
+                self.eat_semis();
+                break;
+            }
+        }
+        if matches!(self.peek_kind(), TokenKind::RBracket) {
+            self.bump();
+        }
+        type_params
+    }
+
+    fn parse_param_list(&mut self, diags: &mut Vec<Diagnostic>) -> Vec<Param> {
+        let mut params = Vec::new();
+        self.eat_semis();
+        while !matches!(self.peek_kind(), TokenKind::RParen | TokenKind::Eof) {
+            // Support Go-style grouped parameters `a, b int` as well as `a int, b int` and `a: int`
+            let mut names = Vec::new();
+            let (pname, pspan) = self.expect_ident(diags, "parameter name");
+            names.push((pname, pspan));
+            while matches!(self.peek_kind(), TokenKind::Comma)
+                && matches!(self.peek_n_kind(1), TokenKind::Ident(_))
+                && matches!(
+                    self.peek_n_kind(2),
+                    TokenKind::Comma | TokenKind::Colon | TokenKind::Int | TokenKind::Int32 | TokenKind::Int64
+                    | TokenKind::Uint | TokenKind::Uint64 | TokenKind::Bool | TokenKind::Float32
+                    | TokenKind::Float64 | TokenKind::Complex128 | TokenKind::StringTy | TokenKind::Byte
+                    | TokenKind::Rune | TokenKind::Qubit | TokenKind::QReg | TokenKind::QInt
+                    | TokenKind::QFixed | TokenKind::LBracket | TokenKind::Map | TokenKind::Func
+                    | TokenKind::Ident(_)
+                )
+            {
+                // Only treat as grouped if the token after the FIRST ident was `,` (meaning no type before `,`)
+                self.bump(); // `,`
+                let (next_n, next_s) = self.expect_ident(diags, "parameter name");
+                names.push((next_n, next_s));
+                if !matches!(self.peek_kind(), TokenKind::Comma) {
+                    break;
+                }
+            }
+            if matches!(self.peek_kind(), TokenKind::Colon) {
+                self.bump();
+            }
+            let pty = self.parse_type(diags);
+            let end = self.peek().span;
+            for (n, s) in names {
+                params.push(Param {
+                    name: n,
+                    ty: pty.clone(),
+                    span: s.merge(end),
+                });
+            }
+            if matches!(self.peek_kind(), TokenKind::Comma) {
+                self.bump();
+                self.eat_semis();
+            } else {
+                self.eat_semis();
+                break;
+            }
+        }
+        params
+    }
+
     fn parse_func_decl(&mut self, diags: &mut Vec<Diagnostic>) -> FuncDecl {
         let start = self.bump().span; // `func`
+
+        // Optional Go method receiver: `func (s State) Method(...)`
+        let mut receiver = None;
+        if matches!(self.peek_kind(), TokenKind::LParen) {
+            self.bump();
+            let (rname, rspan) = self.expect_ident(diags, "receiver name");
+            if matches!(self.peek_kind(), TokenKind::Colon) {
+                self.bump();
+            }
+            let rty = self.parse_type(diags);
+            let rend = if matches!(self.peek_kind(), TokenKind::RParen) {
+                self.bump().span
+            } else {
+                self.peek().span
+            };
+            receiver = Some(Param {
+                name: rname,
+                ty: rty,
+                span: rspan.merge(rend),
+            });
+        }
+
         let (name, _) = self.expect_ident(diags, "function name");
+        let type_params = self.parse_generic_params(diags);
 
         if matches!(self.peek_kind(), TokenKind::LParen) {
             self.bump();
@@ -570,28 +981,7 @@ impl Parser {
             ));
         }
 
-        let mut params = Vec::new();
-        self.eat_semis();
-        while !matches!(self.peek_kind(), TokenKind::RParen | TokenKind::Eof) {
-            let (pname, pspan) = self.expect_ident(diags, "parameter name");
-            if matches!(self.peek_kind(), TokenKind::Colon) {
-                self.bump();
-            }
-            let pty = self.parse_type(diags);
-            let end = self.peek().span;
-            params.push(Param {
-                name: pname,
-                ty: pty,
-                span: pspan.merge(end),
-            });
-            if matches!(self.peek_kind(), TokenKind::Comma) {
-                self.bump();
-                self.eat_semis();
-            } else {
-                self.eat_semis();
-                break;
-            }
-        }
+        let params = self.parse_param_list(diags);
         if matches!(self.peek_kind(), TokenKind::RParen) {
             self.bump();
         }
@@ -611,16 +1001,17 @@ impl Parser {
         let mut ret_ty = None;
         if matches!(self.peek_kind(), TokenKind::Arrow) {
             self.bump();
-            ret_ty = Some(self.parse_type(diags));
+            ret_ty = Some(self.parse_return_type(diags));
         } else if !matches!(self.peek_kind(), TokenKind::LBrace | TokenKind::Eof) {
-            // Also support Go-style return type directly before `{`
-            ret_ty = Some(self.parse_type(diags));
+            ret_ty = Some(self.parse_return_type(diags));
         }
 
         let body = self.parse_block(diags);
         let span = start.merge(body.span);
         FuncDecl {
             name,
+            receiver,
+            type_params,
             params,
             purity,
             ret_ty,
@@ -629,12 +1020,38 @@ impl Parser {
         }
     }
 
-    fn parse_struct_decl(&mut self, diags: &mut Vec<Diagnostic>) -> StructDecl {
-        let start = self.bump().span; // `struct` or `type`
-        let (name, _) = self.expect_ident(diags, "struct name");
-        if matches!(self.peek_kind(), TokenKind::Struct) {
-            self.bump(); // consume `struct` in `type Name struct { ... }`
+    fn parse_return_type(&mut self, diags: &mut Vec<Diagnostic>) -> TypeExpr {
+        if matches!(self.peek_kind(), TokenKind::LParen) {
+            self.bump();
+            let mut tys = Vec::new();
+            while !matches!(self.peek_kind(), TokenKind::RParen | TokenKind::Eof) {
+                tys.push(self.parse_type(diags));
+                if matches!(self.peek_kind(), TokenKind::Comma) {
+                    self.bump();
+                } else {
+                    break;
+                }
+            }
+            if matches!(self.peek_kind(), TokenKind::RParen) {
+                self.bump();
+            }
+            if tys.len() == 1 {
+                tys.into_iter().next().unwrap()
+            } else {
+                TypeExpr::Tuple(tys)
+            }
+        } else {
+            self.parse_type(diags)
         }
+    }
+
+    fn parse_struct_decl(&mut self, diags: &mut Vec<Diagnostic>) -> StructDecl {
+        let start = self.bump().span; // `struct`
+        let (name, _) = self.expect_ident(diags, "struct name");
+        self.parse_struct_body(name, start, diags)
+    }
+
+    fn parse_struct_body(&mut self, name: String, start: Span, diags: &mut Vec<Diagnostic>) -> StructDecl {
         if matches!(self.peek_kind(), TokenKind::LBrace) {
             self.bump();
         }
@@ -693,6 +1110,27 @@ impl Parser {
     }
 
     fn parse_const_expr(&mut self, diags: &mut Vec<Diagnostic>) -> ConstExpr {
+        let mut lhs = self.parse_const_atom(diags);
+        while matches!(
+            self.peek_kind(),
+            TokenKind::Plus | TokenKind::Minus | TokenKind::Star | TokenKind::Slash | TokenKind::Shl | TokenKind::Shr
+        ) {
+            let op = match self.bump().kind {
+                TokenKind::Plus => BinOp::Add,
+                TokenKind::Minus => BinOp::Sub,
+                TokenKind::Star => BinOp::Mul,
+                TokenKind::Slash => BinOp::Div,
+                TokenKind::Shl => BinOp::Shl,
+                TokenKind::Shr => BinOp::Shr,
+                _ => unreachable!(),
+            };
+            let rhs = self.parse_const_atom(diags);
+            lhs = ConstExpr::BinOp(op, Box::new(lhs), Box::new(rhs));
+        }
+        lhs
+    }
+
+    fn parse_const_atom(&mut self, diags: &mut Vec<Diagnostic>) -> ConstExpr {
         match self.peek_kind().clone() {
             TokenKind::IntLit(n) => {
                 self.bump();
@@ -701,6 +1139,14 @@ impl Parser {
             TokenKind::Ident(s) => {
                 self.bump();
                 ConstExpr::Ident(s)
+            }
+            TokenKind::LParen => {
+                self.bump();
+                let inner = self.parse_const_expr(diags);
+                if matches!(self.peek_kind(), TokenKind::RParen) {
+                    self.bump();
+                }
+                inner
             }
             other => {
                 diags.push(Diagnostic::error(
@@ -724,6 +1170,10 @@ impl Parser {
                 self.bump();
                 TypeExpr::Int
             }
+            TokenKind::Int32 => {
+                self.bump();
+                TypeExpr::Int32
+            }
             TokenKind::Int64 => {
                 self.bump();
                 TypeExpr::Int64
@@ -732,13 +1182,105 @@ impl Parser {
                 self.bump();
                 TypeExpr::Uint
             }
+            TokenKind::Uint64 => {
+                self.bump();
+                TypeExpr::Uint64
+            }
+            TokenKind::Byte => {
+                self.bump();
+                TypeExpr::Byte
+            }
+            TokenKind::Rune => {
+                self.bump();
+                TypeExpr::Rune
+            }
+            TokenKind::Float32 => {
+                self.bump();
+                TypeExpr::Float32
+            }
             TokenKind::Float64 => {
                 self.bump();
                 TypeExpr::Float64
             }
+            TokenKind::Complex128 => {
+                self.bump();
+                TypeExpr::Complex128
+            }
             TokenKind::StringTy => {
                 self.bump();
                 TypeExpr::StringTy
+            }
+            TokenKind::Map => {
+                self.bump();
+                if matches!(self.peek_kind(), TokenKind::LBracket) {
+                    self.bump();
+                }
+                let k = self.parse_type(diags);
+                if matches!(self.peek_kind(), TokenKind::RBracket) {
+                    self.bump();
+                }
+                let v = self.parse_type(diags);
+                TypeExpr::Map(Box::new(k), Box::new(v))
+            }
+            TokenKind::Func => {
+                self.bump();
+                let mut fparams = Vec::new();
+                if matches!(self.peek_kind(), TokenKind::LParen) {
+                    self.bump();
+                    while !matches!(self.peek_kind(), TokenKind::RParen | TokenKind::Eof) {
+                        fparams.push(self.parse_type(diags));
+                        if matches!(self.peek_kind(), TokenKind::Comma) {
+                            self.bump();
+                        } else {
+                            break;
+                        }
+                    }
+                    if matches!(self.peek_kind(), TokenKind::RParen) {
+                        self.bump();
+                    }
+                }
+                let purity = match self.peek_kind() {
+                    TokenKind::Unitary => {
+                        self.bump();
+                        PurityMod::Unitary
+                    }
+                    TokenKind::QFree => {
+                        self.bump();
+                        PurityMod::QFree
+                    }
+                    _ => PurityMod::Hybrid,
+                };
+                let mut ret_ty = None;
+                if matches!(self.peek_kind(), TokenKind::Arrow) {
+                    self.bump();
+                    ret_ty = Some(Box::new(self.parse_return_type(diags)));
+                } else if matches!(
+                    self.peek_kind(),
+                    TokenKind::Bool
+                        | TokenKind::Int
+                        | TokenKind::Int32
+                        | TokenKind::Int64
+                        | TokenKind::Uint
+                        | TokenKind::Uint64
+                        | TokenKind::Float32
+                        | TokenKind::Float64
+                        | TokenKind::Complex128
+                        | TokenKind::StringTy
+                        | TokenKind::Qubit
+                        | TokenKind::QReg
+                        | TokenKind::QInt
+                        | TokenKind::QFixed
+                        | TokenKind::LBracket
+                        | TokenKind::Map
+                        | TokenKind::LParen
+                ) {
+                    ret_ty = Some(Box::new(self.parse_return_type(diags)));
+                }
+                TypeExpr::Func {
+                    params: fparams,
+                    purity,
+                    ret_ty,
+                }
             }
             TokenKind::Qubit => {
                 self.bump();
@@ -887,25 +1429,105 @@ impl Parser {
                 let start = self.bump().span; // `defer`
                 if matches!(self.peek_kind(), TokenKind::Adj) {
                     self.bump();
+                    let call = self.parse_expr(diags);
+                    let mut target = None;
+                    if matches!(self.peek_kind(), TokenKind::Arrow) {
+                        self.bump();
+                        let (tname, _) = self.expect_ident(diags, "defer adj target");
+                        target = Some(tname);
+                    }
+                    let end = self.peek().span;
+                    self.expect_semi(diags);
+                    Stmt::DeferAdj {
+                        call,
+                        target,
+                        span: start.merge(end),
+                    }
                 } else {
-                    diags.push(Diagnostic::error(
-                        "E0209",
-                        "expected `adj` after `defer` (`defer adj CallExpr [-> ident]`)",
-                        self.peek().span,
-                    ));
+                    let call = self.parse_expr(diags);
+                    let end = call.span();
+                    self.expect_semi(diags);
+                    Stmt::DeferCall {
+                        call,
+                        span: start.merge(end),
+                    }
                 }
-                let call = self.parse_expr(diags);
-                let mut target = None;
-                if matches!(self.peek_kind(), TokenKind::Arrow) {
+            }
+            TokenKind::Switch => {
+                let start = self.bump().span;
+                let prev_allow = self.allow_struct_lit;
+                self.allow_struct_lit = false;
+                let tag = if matches!(self.peek_kind(), TokenKind::LBrace) {
+                    None
+                } else {
+                    Some(self.parse_expr(diags))
+                };
+                self.allow_struct_lit = prev_allow;
+                if matches!(self.peek_kind(), TokenKind::LBrace) {
                     self.bump();
-                    let (tname, _) = self.expect_ident(diags, "defer adj target");
-                    target = Some(tname);
                 }
-                let end = self.peek().span;
-                self.expect_semi(diags);
-                Stmt::DeferAdj {
-                    call,
-                    target,
+                self.eat_semis();
+                let mut cases = Vec::new();
+                let mut default_block = None;
+                while !matches!(self.peek_kind(), TokenKind::RBrace | TokenKind::Eof) {
+                    if matches!(self.peek_kind(), TokenKind::Case) {
+                        let cstart = self.bump().span;
+                        let mut values = Vec::new();
+                        while !matches!(self.peek_kind(), TokenKind::Colon | TokenKind::Eof) {
+                            values.push(self.parse_expr(diags));
+                            if matches!(self.peek_kind(), TokenKind::Comma) {
+                                self.bump();
+                            } else {
+                                break;
+                            }
+                        }
+                        if matches!(self.peek_kind(), TokenKind::Colon) {
+                            self.bump();
+                        }
+                        self.eat_semis();
+                        let mut body = Vec::new();
+                        while !matches!(
+                            self.peek_kind(),
+                            TokenKind::Case | TokenKind::Default | TokenKind::RBrace | TokenKind::Eof
+                        ) {
+                            body.push(self.parse_stmt(diags));
+                            self.eat_semis();
+                        }
+                        let cend = body.last().map(|s| s.span()).unwrap_or(cstart);
+                        cases.push(SwitchCase {
+                            values,
+                            body,
+                            span: cstart.merge(cend),
+                        });
+                    } else if matches!(self.peek_kind(), TokenKind::Default) {
+                        self.bump();
+                        if matches!(self.peek_kind(), TokenKind::Colon) {
+                            self.bump();
+                        }
+                        self.eat_semis();
+                        let mut body = Vec::new();
+                        while !matches!(
+                            self.peek_kind(),
+                            TokenKind::Case | TokenKind::Default | TokenKind::RBrace | TokenKind::Eof
+                        ) {
+                            body.push(self.parse_stmt(diags));
+                            self.eat_semis();
+                        }
+                        default_block = Some(body);
+                    } else {
+                        self.bump();
+                    }
+                }
+                let end = if matches!(self.peek_kind(), TokenKind::RBrace) {
+                    self.bump().span
+                } else {
+                    self.peek().span
+                };
+                self.eat_semis();
+                Stmt::Switch {
+                    tag,
+                    cases,
+                    default_block,
                     span: start.merge(end),
                 }
             }
@@ -993,6 +1615,51 @@ impl Parser {
                 }
                 let prev_allow = self.allow_struct_lit;
                 self.allow_struct_lit = false;
+                // Check for `for k, v := range iter` or `for k := range iter`
+                if matches!(self.peek_kind(), TokenKind::Ident(_))
+                    && matches!(self.peek_n_kind(1), TokenKind::Comma)
+                    && matches!(self.peek_n_kind(2), TokenKind::Ident(_))
+                    && matches!(self.peek_n_kind(3), TokenKind::ColonEq)
+                    && matches!(self.peek_n_kind(4), TokenKind::Range)
+                {
+                    let (kname, _) = self.expect_ident(diags, "range key");
+                    self.bump(); // `,`
+                    let (vname, _) = self.expect_ident(diags, "range value");
+                    self.bump(); // `:=`
+                    self.bump(); // `range`
+                    let iter = self.parse_expr(diags);
+                    self.allow_struct_lit = prev_allow;
+                    let body = self.parse_block(diags);
+                    let span = start.merge(body.span);
+                    self.eat_semis();
+                    return Stmt::ForRange {
+                        key: kname,
+                        val: Some(vname),
+                        iter,
+                        body,
+                        span,
+                    };
+                }
+                if matches!(self.peek_kind(), TokenKind::Ident(_))
+                    && matches!(self.peek_n_kind(1), TokenKind::ColonEq)
+                    && matches!(self.peek_n_kind(2), TokenKind::Range)
+                {
+                    let (kname, _) = self.expect_ident(diags, "range key");
+                    self.bump(); // `:=`
+                    self.bump(); // `range`
+                    let iter = self.parse_expr(diags);
+                    self.allow_struct_lit = prev_allow;
+                    let body = self.parse_block(diags);
+                    let span = start.merge(body.span);
+                    self.eat_semis();
+                    return Stmt::ForRange {
+                        key: kname,
+                        val: None,
+                        iter,
+                        body,
+                        span,
+                    };
+                }
                 // Check if C-style `for i := 0; i < N; i++` or single condition `for cond`
                 if matches!(self.peek_kind(), TokenKind::Ident(_))
                     && matches!(self.peek_n_kind(1), TokenKind::ColonEq)
@@ -1045,7 +1712,18 @@ impl Parser {
                 ) {
                     None
                 } else {
-                    Some(self.parse_expr(diags))
+                    let first = self.parse_expr(diags);
+                    if matches!(self.peek_kind(), TokenKind::Comma) {
+                        let mut elems = vec![first];
+                        while matches!(self.peek_kind(), TokenKind::Comma) {
+                            self.bump();
+                            elems.push(self.parse_expr(diags));
+                        }
+                        let tspan = elems.first().unwrap().span().merge(elems.last().unwrap().span());
+                        Some(Expr::TupleLit { elems, span: tspan })
+                    } else {
+                        Some(first)
+                    }
                 };
                 let end = value.as_ref().map(|e| e.span()).unwrap_or(start);
                 self.expect_semi(diags);
@@ -1070,7 +1748,7 @@ impl Parser {
                 Stmt::Block(b)
             }
             _ => {
-                // Short declaration `x := expr` or assignment `lhs = expr` or expression statement
+                // Multi-variable short declaration `a, b := expr`
                 if let TokenKind::Ident(_) = self.peek_kind() {
                     if matches!(self.peek_n_kind(1), TokenKind::ColonEq) {
                         let (name, start) = self.expect_ident(diags, "short variable declaration");
@@ -1085,8 +1763,81 @@ impl Parser {
                             span,
                         };
                     }
+                    if matches!(self.peek_n_kind(1), TokenKind::Comma) {
+                        // Lookahead to see if this is `a, b, ... := expr`
+                        let mut k = 0usize;
+                        let mut is_multi_decl = false;
+                        while matches!(self.peek_n_kind(k), TokenKind::Ident(_)) {
+                            k += 1;
+                            if matches!(self.peek_n_kind(k), TokenKind::Comma) {
+                                k += 1;
+                            } else {
+                                if matches!(self.peek_n_kind(k), TokenKind::ColonEq) {
+                                    is_multi_decl = true;
+                                }
+                                break;
+                            }
+                        }
+                        if is_multi_decl {
+                            let start = self.peek().span;
+                            let mut names = Vec::new();
+                            loop {
+                                let (n, _) = self.expect_ident(diags, "short declaration var");
+                                names.push(n);
+                                if matches!(self.peek_kind(), TokenKind::Comma) {
+                                    self.bump();
+                                } else {
+                                    break;
+                                }
+                            }
+                            self.bump(); // `:=`
+                            let first = self.parse_expr(diags);
+                            let init = if matches!(self.peek_kind(), TokenKind::Comma) {
+                                let mut elems = vec![first];
+                                while matches!(self.peek_kind(), TokenKind::Comma) {
+                                    self.bump();
+                                    elems.push(self.parse_expr(diags));
+                                }
+                                let tspan = elems.first().unwrap().span().merge(elems.last().unwrap().span());
+                                Expr::TupleLit { elems, span: tspan }
+                            } else {
+                                first
+                            };
+                            let span = start.merge(init.span());
+                            self.expect_semi(diags);
+                            return Stmt::MultiDecl { names, init, span };
+                        }
+                    }
                 }
                 let lhs = self.parse_expr(diags);
+                if matches!(self.peek_kind(), TokenKind::Comma) {
+                    let mut targets = vec![lhs];
+                    while matches!(self.peek_kind(), TokenKind::Comma) {
+                        self.bump();
+                        targets.push(self.parse_expr(diags));
+                    }
+                    if matches!(self.peek_kind(), TokenKind::Eq) {
+                        self.bump();
+                        let first = self.parse_expr(diags);
+                        let value = if matches!(self.peek_kind(), TokenKind::Comma) {
+                            let mut elems = vec![first];
+                            while matches!(self.peek_kind(), TokenKind::Comma) {
+                                self.bump();
+                                elems.push(self.parse_expr(diags));
+                            }
+                            let tspan = elems.first().unwrap().span().merge(elems.last().unwrap().span());
+                            Expr::TupleLit { elems, span: tspan }
+                        } else {
+                            first
+                        };
+                        let span = targets[0].span().merge(value.span());
+                        self.expect_semi(diags);
+                        return Stmt::MultiAssign { targets, value, span };
+                    }
+                    let span = targets[0].span();
+                    self.expect_semi(diags);
+                    return Stmt::Expr { expr: targets.into_iter().next().unwrap(), span };
+                }
                 self.parse_assign_or_inc_tail(lhs, diags, true)
             }
         }
@@ -1132,6 +1883,38 @@ impl Parser {
                     target: lhs.clone(),
                     value: Expr::Binary {
                         op: BinOp::Sub,
+                        lhs: Box::new(lhs),
+                        rhs: Box::new(rhs),
+                        span,
+                    },
+                    span,
+                }
+            }
+            TokenKind::StarEq
+            | TokenKind::SlashEq
+            | TokenKind::PercentEq
+            | TokenKind::CaretEq
+            | TokenKind::AmpEq
+            | TokenKind::PipeEq
+            | TokenKind::ShlEq
+            | TokenKind::ShrEq => {
+                let op = match self.bump().kind {
+                    TokenKind::StarEq => BinOp::Mul,
+                    TokenKind::SlashEq => BinOp::Div,
+                    TokenKind::PercentEq => BinOp::Rem,
+                    TokenKind::CaretEq => BinOp::BitXor,
+                    TokenKind::AmpEq => BinOp::BitAnd,
+                    TokenKind::PipeEq => BinOp::BitOr,
+                    TokenKind::ShlEq => BinOp::Shl,
+                    TokenKind::ShrEq => BinOp::Shr,
+                    _ => unreachable!(),
+                };
+                let rhs = self.parse_expr(diags);
+                let span = lhs.span().merge(rhs.span());
+                Stmt::Assign {
+                    target: lhs.clone(),
+                    value: Expr::Binary {
+                        op,
                         lhs: Box::new(lhs),
                         rhs: Box::new(rhs),
                         span,
@@ -1251,6 +2034,30 @@ impl Parser {
             if matches!(self.peek_kind(), TokenKind::Dot) {
                 self.bump();
                 let (field, fspan) = self.expect_ident(diags, "field access");
+                if self.is_generic_call_lookahead() {
+                    let type_args = self.parse_generic_args(diags);
+                    let (args, end) = self.parse_call_args(diags, fspan);
+                    let span = lhs.span().merge(end);
+                    lhs = Expr::MethodCall {
+                        receiver: Box::new(lhs),
+                        method: field,
+                        type_args,
+                        args,
+                        span,
+                    };
+                    continue;
+                } else if matches!(self.peek_kind(), TokenKind::LParen) {
+                    let (args, end) = self.parse_call_args(diags, fspan);
+                    let span = lhs.span().merge(end);
+                    lhs = Expr::MethodCall {
+                        receiver: Box::new(lhs),
+                        method: field,
+                        type_args: Vec::new(),
+                        args,
+                        span,
+                    };
+                    continue;
+                }
                 let span = lhs.span().merge(fspan);
                 lhs = Expr::FieldAccess {
                     base: Box::new(lhs),
@@ -1303,6 +2110,85 @@ impl Parser {
         lhs
     }
 
+    /// Returns `true` if the current `[` begins a generic type/const argument list `[...](...)`.
+    fn is_generic_call_lookahead(&self) -> bool {
+        if !matches!(self.peek_kind(), TokenKind::LBracket) {
+            return false;
+        }
+        let mut depth = 0usize;
+        let mut k = 0usize;
+        loop {
+            match self.peek_n_kind(k) {
+                TokenKind::LBracket => depth += 1,
+                TokenKind::RBracket => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        return matches!(self.peek_n_kind(k + 1), TokenKind::LParen);
+                    }
+                }
+                TokenKind::Eof | TokenKind::Semi | TokenKind::LBrace | TokenKind::RBrace => {
+                    return false;
+                }
+                _ => {}
+            }
+            k += 1;
+            if k > 64 {
+                return false;
+            }
+        }
+    }
+
+    fn parse_generic_args(&mut self, diags: &mut Vec<Diagnostic>) -> Vec<GenericArg> {
+        let mut args = Vec::new();
+        if !matches!(self.peek_kind(), TokenKind::LBracket) {
+            return args;
+        }
+        self.bump(); // `[`
+        while !matches!(self.peek_kind(), TokenKind::RBracket | TokenKind::Eof) {
+            if matches!(self.peek_kind(), TokenKind::IntLit(_)) {
+                args.push(GenericArg::Const(self.parse_const_expr(diags)));
+            } else {
+                args.push(GenericArg::Type(self.parse_type(diags)));
+            }
+            if matches!(self.peek_kind(), TokenKind::Comma) {
+                self.bump();
+            } else {
+                break;
+            }
+        }
+        if matches!(self.peek_kind(), TokenKind::RBracket) {
+            self.bump();
+        }
+        args
+    }
+
+    fn parse_call_args(&mut self, diags: &mut Vec<Diagnostic>, fallback: Span) -> (Vec<Expr>, Span) {
+        if matches!(self.peek_kind(), TokenKind::LParen) {
+            self.bump();
+        }
+        let prev_allow = self.allow_struct_lit;
+        self.allow_struct_lit = true;
+        self.eat_semis();
+        let mut args = Vec::new();
+        while !matches!(self.peek_kind(), TokenKind::RParen | TokenKind::Eof) {
+            args.push(self.parse_expr(diags));
+            if matches!(self.peek_kind(), TokenKind::Comma) {
+                self.bump();
+                self.eat_semis();
+            } else {
+                self.eat_semis();
+                break;
+            }
+        }
+        self.allow_struct_lit = prev_allow;
+        let end = if matches!(self.peek_kind(), TokenKind::RParen) {
+            self.bump().span
+        } else {
+            fallback
+        };
+        (args, end)
+    }
+
     fn parse_prefix(&mut self, diags: &mut Vec<Diagnostic>) -> Expr {
         let tok = self.peek().clone();
         match tok.kind {
@@ -1322,9 +2208,129 @@ impl Parser {
                 self.bump();
                 Expr::BoolLit(false, tok.span)
             }
+            TokenKind::Nil => {
+                self.bump();
+                Expr::NilLit(tok.span)
+            }
             TokenKind::StringLit(s) => {
                 self.bump();
                 Expr::StringLit(s, tok.span)
+            }
+            // Type conversion expressions: `float64(x)`, `int(x)`, `uint(x)`, `string(x)`, `bool(x)`
+            TokenKind::Int
+            | TokenKind::Int32
+            | TokenKind::Int64
+            | TokenKind::Uint
+            | TokenKind::Uint64
+            | TokenKind::Byte
+            | TokenKind::Rune
+            | TokenKind::Float32
+            | TokenKind::Float64
+            | TokenKind::StringTy
+            | TokenKind::Bool
+                if matches!(self.peek_n_kind(1), TokenKind::LParen) =>
+            {
+                let cname = match self.bump().kind {
+                    TokenKind::Int => "int",
+                    TokenKind::Int32 => "int32",
+                    TokenKind::Int64 => "int64",
+                    TokenKind::Uint => "uint",
+                    TokenKind::Uint64 => "uint64",
+                    TokenKind::Byte => "byte",
+                    TokenKind::Rune => "rune",
+                    TokenKind::Float32 => "float32",
+                    TokenKind::Float64 => "float64",
+                    TokenKind::StringTy => "string",
+                    TokenKind::Bool => "bool",
+                    _ => unreachable!(),
+                }
+                .to_owned();
+                let (args, end) = self.parse_call_args(diags, tok.span);
+                Expr::Call {
+                    callee: cname,
+                    args,
+                    span: tok.span.merge(end),
+                }
+            }
+            // Map literal: `map[K]V{ k1: v1, ... }`
+            TokenKind::Map => {
+                let ty = self.parse_type(diags);
+                let (key_ty, val_ty) = match ty {
+                    TypeExpr::Map(k, v) => (*k, *v),
+                    other => (TypeExpr::StringTy, other),
+                };
+                if matches!(self.peek_kind(), TokenKind::LBrace) {
+                    self.bump();
+                }
+                let prev_allow = self.allow_struct_lit;
+                self.allow_struct_lit = true;
+                self.eat_semis();
+                let mut entries = Vec::new();
+                while !matches!(self.peek_kind(), TokenKind::RBrace | TokenKind::Eof) {
+                    let k = self.parse_expr(diags);
+                    if matches!(self.peek_kind(), TokenKind::Colon) {
+                        self.bump();
+                    }
+                    let v = self.parse_expr(diags);
+                    entries.push((k, v));
+                    if matches!(self.peek_kind(), TokenKind::Comma) {
+                        self.bump();
+                        self.eat_semis();
+                    } else {
+                        self.eat_semis();
+                        break;
+                    }
+                }
+                self.allow_struct_lit = prev_allow;
+                let end = if matches!(self.peek_kind(), TokenKind::RBrace) {
+                    self.bump().span
+                } else {
+                    tok.span
+                };
+                Expr::MapLit {
+                    key_ty,
+                    val_ty,
+                    entries,
+                    span: tok.span.merge(end),
+                }
+            }
+            // Anonymous function / closure literal: `func(x int) int { ... }`
+            TokenKind::Func => {
+                self.bump();
+                if matches!(self.peek_kind(), TokenKind::LParen) {
+                    self.bump();
+                }
+                let params = self.parse_param_list(diags);
+                if matches!(self.peek_kind(), TokenKind::RParen) {
+                    self.bump();
+                }
+                let purity = match self.peek_kind() {
+                    TokenKind::Unitary => {
+                        self.bump();
+                        PurityMod::Unitary
+                    }
+                    TokenKind::QFree => {
+                        self.bump();
+                        PurityMod::QFree
+                    }
+                    _ => PurityMod::Hybrid,
+                };
+                let mut ret_ty = None;
+                if matches!(self.peek_kind(), TokenKind::Arrow) {
+                    self.bump();
+                    ret_ty = Some(self.parse_return_type(diags));
+                } else if !matches!(self.peek_kind(), TokenKind::LBrace | TokenKind::Eof) {
+                    ret_ty = Some(self.parse_return_type(diags));
+                }
+                let body = self.parse_block(diags);
+                let span = tok.span.merge(body.span);
+                Expr::FuncLit {
+                    params,
+                    purity,
+                    ret_ty,
+                    body,
+                    span,
+                }
             }
             TokenKind::Minus => {
                 self.bump();
@@ -1342,6 +2348,16 @@ impl Parser {
                 let span = tok.span.merge(rhs.span());
                 Expr::Unary {
                     op: UnOp::Not,
+                    expr: Box::new(rhs),
+                    span,
+                }
+            }
+            TokenKind::Tilde => {
+                self.bump();
+                let rhs = self.parse_expr_bp(diags, 17);
+                let span = tok.span.merge(rhs.span());
+                Expr::Unary {
+                    op: UnOp::BitNot,
                     expr: Box::new(rhs),
                     span,
                 }
@@ -1481,28 +2497,17 @@ impl Parser {
             }
             TokenKind::Ident(name) => {
                 self.bump();
-                if matches!(self.peek_kind(), TokenKind::LParen) {
-                    self.bump();
-                    let prev_allow = self.allow_struct_lit;
-                    self.allow_struct_lit = true;
-                    self.eat_semis();
-                    let mut args = Vec::new();
-                    while !matches!(self.peek_kind(), TokenKind::RParen | TokenKind::Eof) {
-                        args.push(self.parse_expr(diags));
-                        if matches!(self.peek_kind(), TokenKind::Comma) {
-                            self.bump();
-                            self.eat_semis();
-                        } else {
-                            self.eat_semis();
-                            break;
-                        }
+                if self.is_generic_call_lookahead() {
+                    let type_args = self.parse_generic_args(diags);
+                    let (args, end) = self.parse_call_args(diags, tok.span);
+                    Expr::GenericCall {
+                        callee: name,
+                        type_args,
+                        args,
+                        span: tok.span.merge(end),
                     }
-                    self.allow_struct_lit = prev_allow;
-                    let end = if matches!(self.peek_kind(), TokenKind::RParen) {
-                        self.bump().span
-                    } else {
-                        tok.span
-                    };
+                } else if matches!(self.peek_kind(), TokenKind::LParen) {
+                    let (args, end) = self.parse_call_args(diags, tok.span);
                     Expr::Call {
                         callee: name,
                         args,
@@ -1564,12 +2569,29 @@ impl Parser {
     }
 }
 
-/// Canonical QGo source code formatter (`qgo fmt`).
+/// Canonical QGo source code formatter (`qgo fmt`) with comment preservation.
 pub fn format_source(ast: &SourceFile) -> String {
     let mut out = String::new();
+    let mut comment_idx = 0usize;
+
+    let emit_comments_before = |pos: u32, indent: usize, comment_idx: &mut usize, out: &mut String| {
+        let pad = "    ".repeat(indent);
+        while *comment_idx < ast.comments.len() && ast.comments[*comment_idx].span.start < pos {
+            out.push_str(&pad);
+            out.push_str(ast.comments[*comment_idx].text.trim_end());
+            out.push('\n');
+            *comment_idx += 1;
+        }
+    };
+
+    emit_comments_before(ast.span.start, 0, &mut comment_idx, &mut out);
     out.push_str(&format!("package {}\n\n", ast.package));
     for imp in &ast.imports {
-        out.push_str(&format!("import \"{}\"\n", imp));
+        if let Some((alias, _)) = ast.import_aliases.iter().find(|(_, p)| p == imp) {
+            out.push_str(&format!("import {} \"{}\"\n", alias, imp));
+        } else {
+            out.push_str(&format!("import \"{}\"\n", imp));
+        }
     }
     if !ast.imports.is_empty() {
         out.push('\n');
@@ -1578,18 +2600,53 @@ pub fn format_source(ast: &SourceFile) -> String {
         if idx > 0 {
             out.push('\n');
         }
+        let item_start = match item {
+            TopLevelDecl::Const(c) => c.span.start,
+            TopLevelDecl::Struct(s) => s.span.start,
+            TopLevelDecl::Func(f) => f.span.start,
+            TopLevelDecl::TypeAlias(t) => t.span.start,
+            TopLevelDecl::Interface(i) => i.span.start,
+        };
+        emit_comments_before(item_start, 0, &mut comment_idx, &mut out);
         match item {
             TopLevelDecl::Const(c) => {
                 out.push_str(&format!("const {} = {}\n", c.name, format_expr(&c.value)));
             }
+            TopLevelDecl::TypeAlias(t) => {
+                out.push_str(&format!("type {} = {}\n", t.name, t.target));
+            }
+            TopLevelDecl::Interface(iface) => {
+                out.push_str(&format!("type {} interface {{\n", iface.name));
+                for m in &iface.methods {
+                    let ps: Vec<String> = m.params.iter().map(|t| t.to_string()).collect();
+                    let r = m.ret_ty.as_ref().map(|t| format!(" {}", t)).unwrap_or_default();
+                    out.push_str(&format!("    {}({}){}\n", m.name, ps.join(", "), r));
+                }
+                out.push_str("}\n");
+            }
             TopLevelDecl::Struct(s) => {
-                out.push_str(&format!("struct {} {{\n", s.name));
+                out.push_str(&format!("type {} struct {{\n", s.name));
                 for f in &s.fields {
                     out.push_str(&format!("    {} {}\n", f.name, f.ty));
                 }
                 out.push_str("}\n");
             }
             TopLevelDecl::Func(f) => {
+                let recv_str = f
+                    .receiver
+                    .as_ref()
+                    .map(|r| format!("({} {}) ", r.name, r.ty))
+                    .unwrap_or_default();
+                let tp_str = if f.type_params.is_empty() {
+                    String::new()
+                } else {
+                    let ps: Vec<String> = f
+                        .type_params
+                        .iter()
+                        .map(|g| if g.is_const { format!("const {} int", g.name) } else { g.name.clone() })
+                        .collect();
+                    format!("[{}]", ps.join(", "))
+                };
                 let params_str: Vec<String> = f
                     .params
                     .iter()
@@ -1606,20 +2663,35 @@ pub fn format_source(ast: &SourceFile) -> String {
                     .map(|t| format!(" -> {}", t))
                     .unwrap_or_default();
                 out.push_str(&format!(
-                    "func {}({}){}{} {{\n",
+                    "func {}{}{}({}){}{} {{\n",
+                    recv_str,
                     f.name,
+                    tp_str,
                     params_str.join(", "),
                     purity_str,
                     ret_str
                 ));
                 for stmt in &f.body.stmts {
+                    emit_comments_before(stmt.span().start, 1, &mut comment_idx, &mut out);
                     format_stmt(stmt, 1, &mut out);
                 }
+                emit_comments_before(f.body.span.end, 1, &mut comment_idx, &mut out);
                 out.push_str("}\n");
             }
         }
     }
+    while comment_idx < ast.comments.len() {
+        out.push_str(ast.comments[comment_idx].text.trim_end());
+        out.push('\n');
+        comment_idx += 1;
+    }
     out
+}
+
+fn format_inline_stmt(stmt: &Stmt) -> String {
+    let mut s = String::new();
+    format_stmt(stmt, 0, &mut s);
+    s.trim().to_owned()
 }
 
 fn format_stmt(stmt: &Stmt, indent: usize, out: &mut String) {
@@ -1632,8 +2704,15 @@ fn format_stmt(stmt: &Stmt, indent: usize, out: &mut String) {
                 out.push_str(&format!("{}{} := {}\n", pad, name, format_expr(init)));
             }
         }
+        Stmt::MultiDecl { names, init, .. } => {
+            out.push_str(&format!("{}{} := {}\n", pad, names.join(", "), format_expr(init)));
+        }
         Stmt::Assign { target, value, .. } => {
             out.push_str(&format!("{}{} = {}\n", pad, format_expr(target), format_expr(value)));
+        }
+        Stmt::MultiAssign { targets, value, .. } => {
+            let ts: Vec<_> = targets.iter().map(format_expr).collect();
+            out.push_str(&format!("{}{} = {}\n", pad, ts.join(", "), format_expr(value)));
         }
         Stmt::DeferAdj { call, target, .. } => {
             if let Some(t) = target {
@@ -1641,6 +2720,52 @@ fn format_stmt(stmt: &Stmt, indent: usize, out: &mut String) {
             } else {
                 out.push_str(&format!("{}defer adj {}\n", pad, format_expr(call)));
             }
+        }
+        Stmt::DeferCall { call, .. } => {
+            out.push_str(&format!("{}defer {}\n", pad, format_expr(call)));
+        }
+        Stmt::Switch {
+            tag,
+            cases,
+            default_block,
+            ..
+        } => {
+            if let Some(t) = tag {
+                out.push_str(&format!("{}switch {} {{\n", pad, format_expr(t)));
+            } else {
+                out.push_str(&format!("{}switch {{\n", pad));
+            }
+            for c in cases {
+                let vs: Vec<_> = c.values.iter().map(format_expr).collect();
+                out.push_str(&format!("{}case {}:\n", pad, vs.join(", ")));
+                for s in &c.body {
+                    format_stmt(s, indent + 1, out);
+                }
+            }
+            if let Some(def) = default_block {
+                out.push_str(&format!("{}default:\n", pad));
+                for s in def {
+                    format_stmt(s, indent + 1, out);
+                }
+            }
+            out.push_str(&format!("{}}}\n", pad));
+        }
+        Stmt::ForRange {
+            key,
+            val,
+            iter,
+            body,
+            ..
+        } => {
+            if let Some(v) = val {
+                out.push_str(&format!("{}for {}, {} := range {} {{\n", pad, key, v, format_expr(iter)));
+            } else {
+                out.push_str(&format!("{}for {} := range {} {{\n", pad, key, format_expr(iter)));
+            }
+            for s in &body.stmts {
+                format_stmt(s, indent + 1, out);
+            }
+            out.push_str(&format!("{}}}\n", pad));
         }
         Stmt::QuantumMod { kind, body, .. } => {
             let prefix = match kind {
@@ -1672,8 +2797,25 @@ fn format_stmt(stmt: &Stmt, indent: usize, out: &mut String) {
             }
             out.push_str(&format!("{}}}\n", pad));
         }
-        Stmt::For { cond, body, .. } => {
-            if let Some(c) = cond {
+        Stmt::For {
+            init,
+            cond,
+            post,
+            body,
+            ..
+        } => {
+            if init.is_some() || post.is_some() {
+                let init_s = init
+                    .as_deref()
+                    .map(format_inline_stmt)
+                    .unwrap_or_default();
+                let cond_s = cond.as_ref().map(format_expr).unwrap_or_default();
+                let post_s = post
+                    .as_deref()
+                    .map(format_inline_stmt)
+                    .unwrap_or_default();
+                out.push_str(&format!("{}for {}; {}; {} {{\n", pad, init_s, cond_s, post_s));
+            } else if let Some(c) = cond {
                 out.push_str(&format!("{}for {} {{\n", pad, format_expr(c)));
             } else {
                 out.push_str(&format!("{}for {{\n", pad));
@@ -1711,7 +2853,22 @@ pub fn format_expr(expr: &Expr) -> String {
         Expr::IntLit(n, _) => n.to_string(),
         Expr::FloatLit(s, _) => s.clone(),
         Expr::BoolLit(b, _) => b.to_string(),
-        Expr::StringLit(s, _) => format!("\"{}\"", s),
+        Expr::StringLit(s, _) => {
+            let mut esc = String::with_capacity(s.len() + 2);
+            esc.push('"');
+            for ch in s.chars() {
+                match ch {
+                    '\\' => esc.push_str("\\\\"),
+                    '"' => esc.push_str("\\\""),
+                    '\n' => esc.push_str("\\n"),
+                    '\r' => esc.push_str("\\r"),
+                    '\t' => esc.push_str("\\t"),
+                    c => esc.push(c),
+                }
+            }
+            esc.push('"');
+            esc
+        }
         Expr::StructLit { name, fields, .. } => {
             let fs: Vec<_> = fields
                 .iter()
@@ -1745,6 +2902,7 @@ pub fn format_expr(expr: &Expr) -> String {
             let p = match op {
                 UnOp::Neg => "-",
                 UnOp::Not => "!",
+                UnOp::BitNot => "~",
             };
             format!("{}{}", p, format_expr(expr))
         }
@@ -1755,6 +2913,50 @@ pub fn format_expr(expr: &Expr) -> String {
                 format!("ctrl({}) {}", s.join(", "), format_expr(expr))
             }
         },
+        Expr::NilLit(_) => "nil".to_owned(),
+        Expr::MapLit { key_ty, val_ty, entries, .. } => {
+            let es: Vec<_> = entries
+                .iter()
+                .map(|(k, v)| format!("{}: {}", format_expr(k), format_expr(v)))
+                .collect();
+            format!("map[{}]{}{{ {} }}", key_ty, val_ty, es.join(", "))
+        }
+        Expr::TupleLit { elems, .. } => {
+            let es: Vec<_> = elems.iter().map(format_expr).collect();
+            es.join(", ")
+        }
+        Expr::FuncLit { params, ret_ty, .. } => {
+            let ps: Vec<_> = params.iter().map(|p| format!("{} {}", p.name, p.ty)).collect();
+            let r = ret_ty.as_ref().map(|t| format!(" {}", t)).unwrap_or_default();
+            format!("func({}){} {{ ... }}", ps.join(", "), r)
+        }
+        Expr::GenericCall { callee, type_args, args, .. } => {
+            let tas: Vec<_> = type_args
+                .iter()
+                .map(|g| match g {
+                    GenericArg::Const(c) => c.to_string(),
+                    GenericArg::Type(t) => t.to_string(),
+                })
+                .collect();
+            let a: Vec<_> = args.iter().map(format_expr).collect();
+            format!("{}[{}]({})", callee, tas.join(", "), a.join(", "))
+        }
+        Expr::MethodCall { receiver, method, type_args, args, .. } => {
+            let tas = if type_args.is_empty() {
+                String::new()
+            } else {
+                let s: Vec<_> = type_args
+                    .iter()
+                    .map(|g| match g {
+                        GenericArg::Const(c) => c.to_string(),
+                        GenericArg::Type(t) => t.to_string(),
+                    })
+                    .collect();
+                format!("[{}]", s.join(", "))
+            };
+            let a: Vec<_> = args.iter().map(format_expr).collect();
+            format!("{}.{}{}({})", format_expr(receiver), method, tas, a.join(", "))
+        }
         Expr::FieldAccess { base, field, .. } => format!("{}.{}", format_expr(base), field),
     }
 }

@@ -1,0 +1,30 @@
+{
+  "name": "qgo-language",
+  "displayName": "QGo Quantum Programming Language",
+  "description": "Syntax highlighting and LSP integration for QGo (.qg) quantum-classical programs",
+  "version": "1.0.0",
+  "publisher": "qgo-lang",
+  "engines": {
+    "vscode": "^1.80.0"
+  },
+  "categories": [
+    "Programming Languages"
+  ],
+  "contributes": {
+    "languages": [
+      {
+        "id": "qgo",
+        "aliases": ["QGo", "qgo"],
+        "extensions": [".qg"],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "qgo",
+        "scopeName": "source.qgo",
+        "path": "./syntaxes/qgo.tmLanguage.json"
+      }
+    ]
+  }
+}
