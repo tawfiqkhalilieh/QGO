@@ -1,0 +1,27 @@
+package time
+
+// Instant records a wall-clock timestamp in milliseconds and nanoseconds.
+type Instant struct {
+    UnixMs int
+    UnixNs int
+}
+
+func Now() Instant {
+    return Instant{UnixMs: time_now_ms(), UnixNs: time_now_ns()}
+}
+
+func NowMs() int {
+    return time_now_ms()
+}
+
+func NowNs() int {
+    return time_now_ns()
+}
+
+func SleepMs(ms int) {
+    time_sleep_ms(ms)
+}
+
+func SinceMs(start Instant) int {
+    return time_now_ms() - start.UnixMs
+}

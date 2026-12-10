@@ -69,12 +69,12 @@ Or from a local checkout:
 - `crates/qgo_transpile` — Hardware topology models (`linear`, `grid`, `all-to-all`), native gate basis translation, and SABRE lookahead SWAP router.
 - `crates/qgo_codegen_qasm` — OpenQASM 3.0 & OpenQASM 2.0 emitters.
 - `crates/qgo_codegen_qir` — LLVM 17+/23 opaque-`ptr` QIR Base & Adaptive Profile emitters (validated via `llvm-as`), genuine Quantinuum HUGR v1 linear dataflow graph emitter, and AOT Rust/Native codegen (`emit_rust_aot`) with real RAII Tri-Color Mark-and-Sweep GC.
-- `crates/qgo_sim` — `StatevectorSim` (seeded `Xoshiro256++` Born-rule shots & Pauli expectation values), bit-packed `StabilizerSim` (512+ qubits), `DensityMatrixSim` & Monte-Carlo `NoiseModel`, `MpsSim` tensor-network simulator (60+ qubits), `HybridExecutor` (direct SSA CFG execution), `ClassicalHeapGC` (Dijkstra tri-color write barriers), `QGoVM`, and `qgo_sim::viz` (GIF89a, SVG circuit diagrams, and step-by-step Bloch/purity debugger).
+- `crates/qgo_sim` — Multi-threaded `StatevectorSim` (`std::thread::scope`, seeded `Xoshiro256++` Born-rule shots, Pauli expectation values, Parameter-Shift & Fast Adjoint variational autodiff), bit-packed `StabilizerSim` (512+ qubits), `DensityMatrixSim` & Monte-Carlo `NoiseModel`, `MpsSim` tensor-network simulator (60+ qubits), `HybridExecutor`, `NetRuntime` (TCP/TLS 1.2/1.3/HTTP), `ClassicalHeapGC` (Dijkstra tri-color write barriers), `QGoVM` (goroutines, channels, `select`, `panic`/`recover`), and `qgo_sim::viz` (GIF89a, SVG circuits, step debugger).
 - `crates/qgo_lsp` — Full JSON-RPC 2.0 Language Server (`--stdio`) with live diagnostics, hover with static quantum resource counts, go-to-definition, completion, `E0401` quick-fix code actions, document symbols, and formatting.
-- `crates/qgo_driver` — End-to-end compiler driver, pluggable `QpuProvider` adapters, and `qgo` CLI (`init`, `check`, `build`, `run`, `test`, `estimate`, `debug`, `doc`, `viz`, `fmt`, `lsp`).
-- `std/` — 20 verified standard library modules: 13 algorithm & memory benchmarks + reusable classical & generic quantum packages (`math.qg`, `slices.qg`, `testing.qg`, `q_qft.qg`, `q_grover.qg`, `q_arith.qg`, `q_chem.qg`).
+- `crates/qgo_driver` — End-to-end compiler driver, interactive `qgo repl`, pluggable Local & Cloud QPU REST providers (`IonQ`, `IBM Quantum`, `Azure Quantum`), project-mode `qgo.toml` discovery, and `qgo` CLI (`init`, `check`, `build`, `run`, `test`, `estimate`, `debug`, `doc`, `viz`, `fmt`, `repl`, `lsp`).
+- `std/` — 29 verified standard library modules: 13 algorithm & memory benchmarks + 16 reusable classical, networking, systems, and generic quantum packages (`math`, `slices`, `testing`, `errors`, `strings`, `json`, `os`, `time`, `crypto`, `net`, `http`, `q_qft`, `q_grover`, `q_arith`, `q_chem`, `q_opt`).
 - `selfhost/qgo_compiler.qg` — Self-hosting QGo compiler written in QGo itself, verified via a 3-stage bootstrap fixed point (`Stage 0 -> Stage 1 -> Stage 2 == Stage 3`).
-- `editors/vscode/` — VS Code TextMate syntax grammar & language configuration.
+- `editors/vscode/` — VS Code extension with TextMate grammar + TypeScript LSP client wired to `qgo lsp --stdio`.
 
 ---
 

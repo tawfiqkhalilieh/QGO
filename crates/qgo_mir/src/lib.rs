@@ -1579,7 +1579,11 @@ fn stmt_references_var(stmt: &Stmt, var: &str) -> bool {
         }
         Stmt::Break(_) | Stmt::Continue(_) => false,
         Stmt::Block(b) => b.stmts.iter().any(|s| stmt_references_var(s, var)),
-        Stmt::Expr { expr, .. } => expr_references_var(expr, var),
+        Stmt::Expr { expr, .. } | Stmt::Go { call: expr, .. } => expr_references_var(expr, var),
+        Stmt::ChanSend { chan, value, .. } => {
+            expr_references_var(chan, var) || expr_references_var(value, var)
+        }
+        Stmt::Select { .. } => false,
     }
 }
 

@@ -1,0 +1,29 @@
+package qopt
+
+const HalfPi = 1.5707963267948966
+
+// ParamShiftGrad computes the exact parameter-shift derivative for scalar objective `energy(theta)`.
+func ParamShiftGrad(energy func(float64) float64, theta float64) float64 {
+    ePlus := energy(theta + HalfPi)
+    eMinus := energy(theta - HalfPi)
+    return 0.5 * (ePlus - eMinus)
+}
+
+// GradientDescentStep performs a single gradient descent update on a parameter slice.
+func GradientDescentStep(params []float64, grads []float64, lr float64) []float64 {
+    out := []float64{}
+    for i := 0; i < len(params); i++ {
+        out = append(out, params[i] - lr * grads[i])
+    }
+    return out
+}
+
+// Optimize1D minimizes a 1-parameter variational energy function using exact parameter-shift descent.
+func Optimize1D(energy func(float64) float64, initTheta float64, lr float64, steps int) float64 {
+    theta := initTheta
+    for i := 0; i < steps; i++ {
+        g := ParamShiftGrad(energy, theta)
+        theta = theta - lr * g
+    }
+    return theta
+}

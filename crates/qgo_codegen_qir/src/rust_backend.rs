@@ -89,11 +89,18 @@ impl<'a> RustEmitter<'a> {
                     self.rust_type(v)
                 )
             }
+            TypeExpr::Chan(inner) => format!("QgoChan<{}>", self.rust_type(inner)),
             TypeExpr::Tuple(ts) => {
                 let ps: Vec<String> = ts.iter().map(|t| self.rust_type(t)).collect();
                 format!("({})", ps.join(", "))
             }
-            TypeExpr::Func { .. } => "fn()".to_owned(),
+            TypeExpr::Func { params, ret_ty, .. } => {
+                let ps: Vec<String> = params.iter().map(|t| self.rust_type(t)).collect();
+                match ret_ty {
+                    Some(r) => format!("fn({}) -> {}", ps.join(", "), self.rust_type(r)),
+                    None => format!("fn({})", ps.join(", ")),
+                }
+            }
             TypeExpr::Named(s) => s.clone(),
             TypeExpr::Qubit | TypeExpr::QReg(_) | TypeExpr::QInt(_) | TypeExpr::QFixed(_, _) => {
                 "QRegHandle".to_owned()
@@ -111,6 +118,7 @@ impl<'a> RustEmitter<'a> {
             TypeExpr::StringTy => "String::new()".to_owned(),
             TypeExpr::Slice(_) => "Vec::new()".to_owned(),
             TypeExpr::Map(_, _) => "std::collections::HashMap::new()".to_owned(),
+            TypeExpr::Chan(_) => "QgoChan::new(1)".to_owned(),
             TypeExpr::Tuple(ts) => {
                 let ps: Vec<String> = ts.iter().map(|t| self.default_expr_for_type(t)).collect();
                 format!("({})", ps.join(", "))
@@ -134,6 +142,13 @@ impl<'a> RustEmitter<'a> {
         self.writeln("#![allow(unused_variables, unused_mut, dead_code, non_snake_case, non_camel_case_types, unreachable_code, clippy::all)]");
         self.writeln("");
         self.emit_runtime_prelude();
+        self.emit_concurrency_prelude();
+        if ast_uses_net(self.ast) {
+            self.out.push_str(crate::aot_net_rt::AOT_NET_RUNTIME_SRC);
+        }
+        if ast_uses_sys(self.ast) {
+            self.out.push_str(crate::aot_sys_rt::AOT_SYS_RUNTIME_SRC);
+        }
         self.writeln("");
 
         // Emit constants
@@ -681,6 +696,78 @@ pub fn qgo_assert(cond: bool, msg: &str) {
         );
     }
 
+    fn emit_concurrency_prelude(&mut self) {
+        self.out.push_str(
+            r#"
+#[derive(Clone)]
+pub struct QgoChan<T> {
+    inner: std::sync::Arc<(std::sync::Mutex<(std::collections::VecDeque<T>, bool)>, std::sync::Condvar)>,
+    cap: usize,
+}
+impl<T: Default + Clone> QgoChan<T> {
+    pub fn new(cap: usize) -> Self {
+        Self {
+            inner: std::sync::Arc::new((
+                std::sync::Mutex::new((std::collections::VecDeque::new(), false)),
+                std::sync::Condvar::new(),
+            )),
+            cap: cap.max(1),
+        }
+    }
+    pub fn send(&self, val: T) {
+        let (lock, cvar) = &*self.inner;
+        let mut st = lock.lock().unwrap();
+        while !st.1 && st.0.len() >= self.cap {
+            st = cvar.wait(st).unwrap();
+        }
+        if !st.1 {
+            st.0.push_back(val);
+            cvar.notify_all();
+        }
+    }
+    pub fn try_send(&self, val: T) -> bool {
+        let (lock, cvar) = &*self.inner;
+        let mut st = lock.lock().unwrap();
+        if st.1 || st.0.len() >= self.cap {
+            return false;
+        }
+        st.0.push_back(val);
+        cvar.notify_all();
+        true
+    }
+    pub fn recv(&self) -> T {
+        let (lock, cvar) = &*self.inner;
+        let mut st = lock.lock().unwrap();
+        while st.0.is_empty() && !st.1 {
+            st = cvar.wait(st).unwrap();
+        }
+        let v = st.0.pop_front().unwrap_or_default();
+        cvar.notify_all();
+        v
+    }
+    pub fn try_recv(&self) -> Option<T> {
+        let (lock, cvar) = &*self.inner;
+        let mut st = lock.lock().unwrap();
+        if let Some(v) = st.0.pop_front() {
+            cvar.notify_all();
+            return Some(v);
+        }
+        if st.1 {
+            return Some(T::default());
+        }
+        None
+    }
+    pub fn close(&self) {
+        let (lock, cvar) = &*self.inner;
+        let mut st = lock.lock().unwrap();
+        st.1 = true;
+        cvar.notify_all();
+    }
+}
+"#,
+        );
+    }
+
     fn emit_func(&mut self, f: &FuncDecl) {
         let mut params = Vec::new();
         let mut var_types: HashMap<String, TypeExpr> = HashMap::new();
@@ -777,11 +864,23 @@ pub fn qgo_assert(cond: bool, msg: &str) {
                 .get(callee)
                 .and_then(|f| f.ret_ty.clone())
                 .unwrap_or(TypeExpr::Int),
-            Expr::MethodCall { method, .. } => self
-                .func_sigs
-                .get(method)
-                .and_then(|f| f.ret_ty.clone())
-                .unwrap_or(TypeExpr::Int),
+            Expr::MethodCall { receiver, method, .. } => {
+                if let TypeExpr::Named(sname) = self.infer_expr_type(receiver, var_types) {
+                    let mangled = format!("{}__{}", sname, method);
+                    if let Some(f) = self.func_sigs.get(&mangled) {
+                        return f.ret_ty.clone().unwrap_or(TypeExpr::Int);
+                    }
+                }
+                self.func_sigs
+                    .get(method)
+                    .and_then(|f| f.ret_ty.clone())
+                    .unwrap_or(TypeExpr::Int)
+            }
+            Expr::ChanRecv { chan, .. } => match self.infer_expr_type(chan, var_types) {
+                TypeExpr::Chan(inner) => *inner,
+                _ => TypeExpr::Int,
+            },
+            Expr::MakeChan { elem_ty, .. } => TypeExpr::Chan(Box::new(elem_ty.clone())),
             Expr::StructLit { name, .. } => TypeExpr::Named(name.clone()),
             Expr::SliceLit { elem_ty, .. } => TypeExpr::Slice(Box::new(elem_ty.clone())),
             Expr::QAlloc {
@@ -798,6 +897,7 @@ pub fn qgo_assert(cond: bool, msg: &str) {
             Expr::Measure { .. } => TypeExpr::Int,
             Expr::Index { base, .. } => match self.infer_expr_type(base, var_types) {
                 TypeExpr::Slice(inner) | TypeExpr::Array(_, inner) => *inner,
+                TypeExpr::Map(_, val) => *val,
                 TypeExpr::QReg(_) | TypeExpr::QInt(_) | TypeExpr::QFixed(_, _) => TypeExpr::Qubit,
                 _ => TypeExpr::Int,
             },
@@ -848,21 +948,42 @@ pub fn qgo_assert(cond: bool, msg: &str) {
                 | "gc_total_swept"
                 | "gc_live_bytes"
                 | "qpool_recycled_count"
-                | "qpool_peak_qubits" => TypeExpr::Int,
+                | "qpool_peak_qubits"
+                | "net_dial"
+                | "net_dial_tls"
+                | "net_listen"
+                | "net_listen_tls"
+                | "net_accept"
+                | "net_write"
+                | "time_now_ms"
+                | "time_now_ns"
+                | "str_index_of" => TypeExpr::Int,
                 "prob_zero" | "prob_basis" => TypeExpr::Float64,
                 "int_to_str" | "float_to_str" | "char_at" | "from_byte" | "substr" | "trim"
-                | "join" | "replace" | "format" | "read_file" => TypeExpr::StringTy,
-                "contains" | "starts_with" | "ends_with" | "write_file" => TypeExpr::Bool,
-                "split" | "args" => TypeExpr::Slice(Box::new(TypeExpr::StringTy)),
+                | "join" | "replace" | "format" | "read_file"
+                | "net_local_addr" | "net_read" | "net_read_all" | "net_last_error"
+                | "os_getenv" | "os_cwd" | "crypto_sha256" | "crypto_hmac_sha256"
+                | "crypto_base64_encode" | "crypto_base64_decode" | "crypto_random_hex"
+                | "str_to_lower" | "str_to_upper" | "recover" => TypeExpr::StringTy,
+                "contains" | "starts_with" | "ends_with" | "write_file" | "net_close"
+                | "os_setenv" | "os_mkdir_all" | "os_remove" | "os_file_exists" => TypeExpr::Bool,
+                "split" | "args" | "http_request_raw" | "os_read_dir" | "os_exec" => {
+                    TypeExpr::Slice(Box::new(TypeExpr::StringTy))
+                }
                 "append" => args
                     .first()
                     .map(|a| self.infer_expr_type(a, var_types))
                     .unwrap_or_else(|| TypeExpr::Slice(Box::new(TypeExpr::Int))),
-                _ => self
-                    .func_sigs
-                    .get(callee)
-                    .and_then(|f| f.ret_ty.clone())
-                    .unwrap_or(TypeExpr::Int),
+                _ => {
+                    if let Some(TypeExpr::Func { ret_ty, .. }) = var_types.get(callee) {
+                        ret_ty.as_deref().cloned().unwrap_or(TypeExpr::Int)
+                    } else {
+                        self.func_sigs
+                            .get(callee)
+                            .and_then(|f| f.ret_ty.clone())
+                            .unwrap_or(TypeExpr::Int)
+                    }
+                }
             },
         }
     }
@@ -883,6 +1004,15 @@ pub fn qgo_assert(cond: bool, msg: &str) {
                 self.writeln(&format!("let mut {} = {};", name, rhs));
             }
             Stmt::Assign { target, value, .. } => {
+                if let Expr::Index { base, index, .. } = target {
+                    if matches!(self.infer_expr_type(base, var_types), TypeExpr::Map(_, _)) {
+                        let b = self.emit_lvalue(base, var_types);
+                        let k = self.emit_expr(index, var_types, ctrls, false);
+                        let v = self.emit_expr(value, var_types, ctrls, false);
+                        self.writeln(&format!("{}.insert({}, {});", b, k, v));
+                        return;
+                    }
+                }
                 let lhs = self.emit_lvalue(target, var_types);
                 let rhs = self.emit_expr(value, var_types, ctrls, false);
                 self.writeln(&format!("{} = {};", lhs, rhs));
@@ -901,6 +1031,91 @@ pub fn qgo_assert(cond: bool, msg: &str) {
             Stmt::DeferCall { call, .. } => {
                 let s = self.emit_expr(call, var_types, ctrls, false);
                 self.writeln(&format!("/* defer */ {};", s));
+            }
+            Stmt::Go { call, .. } => {
+                if let Expr::Call { callee, args, .. } = call {
+                    let mut arg_names = Vec::new();
+                    for (idx, a) in args.iter().enumerate() {
+                        let an = format!("__go_arg_{}", idx);
+                        let av = self.emit_expr(a, var_types, ctrls, false);
+                        self.writeln(&format!("let {} = {};", an, av));
+                        arg_names.push(an);
+                    }
+                    let call_str = if matches!(var_types.get(callee), Some(TypeExpr::Func { .. })) {
+                        self.writeln(&format!("let __go_fn = {}.clone();", callee));
+                        format!("(__go_fn)({})", arg_names.join(", "))
+                    } else {
+                        format!("qgo_fn_{}({})", callee, arg_names.join(", "))
+                    };
+                    self.writeln(&format!("std::thread::spawn(move || {{ {}; }});", call_str));
+                } else {
+                    let s = self.emit_expr(call, var_types, ctrls, false);
+                    self.writeln(&format!("std::thread::spawn(move || {{ {}; }});", s));
+                }
+            }
+            Stmt::ChanSend { chan, value, .. } => {
+                let c = self.emit_expr(chan, var_types, ctrls, false);
+                let v = self.emit_expr(value, var_types, ctrls, false);
+                self.writeln(&format!("{}.send({});", c, v));
+            }
+            Stmt::Select {
+                cases,
+                default_block,
+                ..
+            } => {
+                self.writeln("loop {");
+                self.indent += 1;
+                for c in cases {
+                    match &c.kind {
+                        qgo_syntax::SelectCaseKind::Recv { var, chan } => {
+                            let c_str = self.emit_expr(chan, var_types, ctrls, false);
+                            let pat = var.as_deref().unwrap_or("_");
+                            let pat_mut = if pat == "_" { "_".to_owned() } else { format!("mut {}", pat) };
+                            self.writeln(&format!("if let Some({}) = {}.try_recv() {{", pat_mut, c_str));
+                            self.indent += 1;
+                            let mut cv = var_types.clone();
+                            if let Some(vn) = var {
+                                if vn != "_" {
+                                    let elem_ty = match self.infer_expr_type(chan, var_types) {
+                                        TypeExpr::Chan(inner) => *inner,
+                                        _ => TypeExpr::Int,
+                                    };
+                                    cv.insert(vn.clone(), elem_ty);
+                                }
+                            }
+                            for s in &c.body {
+                                self.emit_stmt(s, &mut cv, ctrls);
+                            }
+                            self.writeln("break;");
+                            self.indent -= 1;
+                            self.writeln("}");
+                        }
+                        qgo_syntax::SelectCaseKind::Send { chan, value } => {
+                            let c_str = self.emit_expr(chan, var_types, ctrls, false);
+                            let v_str = self.emit_expr(value, var_types, ctrls, false);
+                            self.writeln(&format!("if {}.try_send({}) {{", c_str, v_str));
+                            self.indent += 1;
+                            let mut cv = var_types.clone();
+                            for s in &c.body {
+                                self.emit_stmt(s, &mut cv, ctrls);
+                            }
+                            self.writeln("break;");
+                            self.indent -= 1;
+                            self.writeln("}");
+                        }
+                    }
+                }
+                if let Some(def) = default_block {
+                    let mut dv = var_types.clone();
+                    for s in def {
+                        self.emit_stmt(s, &mut dv, ctrls);
+                    }
+                    self.writeln("break;");
+                } else {
+                    self.writeln("std::thread::sleep(std::time::Duration::from_millis(1));");
+                }
+                self.indent -= 1;
+                self.writeln("}");
             }
             Stmt::Switch {
                 tag,
@@ -957,8 +1172,29 @@ pub fn qgo_assert(cond: bool, msg: &str) {
                 body,
                 ..
             } => {
+                let iter_ty = self.infer_expr_type(iter, var_types);
                 let iter_s = self.emit_expr(iter, var_types, ctrls, false);
                 let vpat = val.as_deref().unwrap_or("_");
+                if let TypeExpr::Map(kt, vt) = iter_ty {
+                    self.writeln(&format!(
+                        "for ({}, {}) in ({}).clone() {{",
+                        key, vpat, iter_s
+                    ));
+                    self.indent += 1;
+                    let mut lv = var_types.clone();
+                    if key != "_" {
+                        lv.insert(key.clone(), *kt);
+                    }
+                    if let Some(vn) = val {
+                        if vn != "_" {
+                            lv.insert(vn.clone(), *vt);
+                        }
+                    }
+                    self.emit_block(body, &mut lv, ctrls);
+                    self.indent -= 1;
+                    self.writeln("}");
+                    return;
+                }
                 self.writeln(&format!(
                     "for ({}, {}) in ({}).iter().cloned().enumerate() {{",
                     key, vpat, iter_s
@@ -1149,6 +1385,8 @@ pub fn qgo_assert(cond: bool, msg: &str) {
                     matches!(it, TopLevelDecl::Const(c) if c.name == *name && matches!(c.value, Expr::StringLit(_, _)))
                 }) {
                     format!("{}.to_string()", name)
+                } else if !var_types.contains_key(name) && self.func_sigs.contains_key(name) {
+                    format!("qgo_fn_{}", name)
                 } else {
                     format!("{}.clone()", name)
                 }
@@ -1182,9 +1420,27 @@ pub fn qgo_assert(cond: bool, msg: &str) {
                     .collect();
                 format!("({})", ps.join(", "))
             }
-            Expr::FuncLit { params, .. } => {
-                let ps: Vec<String> = params.iter().map(|p| format!("{}: {}", p.name, self.rust_type(&p.ty))).collect();
-                format!("|{}| {{ Default::default() }}", ps.join(", "))
+            Expr::FuncLit {
+                params,
+                ret_ty,
+                body,
+                ..
+            } => {
+                let ps: Vec<String> = params
+                    .iter()
+                    .map(|p| format!("mut {}: {}", p.name, self.rust_type(&p.ty)))
+                    .collect();
+                let ret_s = ret_ty
+                    .as_ref()
+                    .map(|r| format!(" -> {}", self.rust_type(r)))
+                    .unwrap_or_default();
+                let mut sub = RustEmitter::new(self.ast);
+                let mut sub_vars = var_types.clone();
+                for p in params {
+                    sub_vars.insert(p.name.clone(), p.ty.clone());
+                }
+                sub.emit_block(body, &mut sub_vars, ctrls);
+                format!("move |{}|{} {{\n{}\n}}", ps.join(", "), ret_s, sub.out)
             }
             Expr::GenericCall { callee, args, .. } => {
                 let a: Vec<String> = args
@@ -1193,11 +1449,24 @@ pub fn qgo_assert(cond: bool, msg: &str) {
                     .collect();
                 format!("qgo_fn_{}({})", callee, a.join(", "))
             }
-            Expr::MethodCall { method, args, .. } => {
-                let a: Vec<String> = args
+            Expr::MethodCall {
+                receiver,
+                method,
+                args,
+                ..
+            } => {
+                let mut a: Vec<String> = args
                     .iter()
                     .map(|e| self.emit_expr(e, var_types, ctrls, false))
                     .collect();
+                if let TypeExpr::Named(sname) = self.infer_expr_type(receiver, var_types) {
+                    let mangled = format!("{}__{}", sname, method);
+                    if self.func_sigs.contains_key(&mangled) {
+                        let recv_s = self.emit_expr(receiver, var_types, ctrls, false);
+                        a.insert(0, recv_s);
+                        return format!("qgo_fn_{}({})", mangled, a.join(", "));
+                    }
+                }
                 format!("qgo_fn_{}({})", method, a.join(", "))
             }
             Expr::StructLit { name, fields, .. } => {
@@ -1277,6 +1546,8 @@ pub fn qgo_assert(cond: bool, msg: &str) {
                     format!("{}.index({})", b_str, i_str)
                 } else if matches!(bt, TypeExpr::StringTy) {
                     format!("qgo_byte_at(&{}, {})", b_str, i_str)
+                } else if matches!(bt, TypeExpr::Map(_, _)) {
+                    format!("{}.get(&{}).cloned().unwrap_or_default()", b_str, i_str)
                 } else {
                     format!("{}[({}) as usize].clone()", b_str, i_str)
                 }
@@ -1321,6 +1592,17 @@ pub fn qgo_assert(cond: bool, msg: &str) {
             Expr::FieldAccess { base, field, .. } => {
                 let b_str = self.emit_expr(base, var_types, ctrls, false);
                 format!("{}.{}.clone()", b_str, field)
+            }
+            Expr::ChanRecv { chan, .. } => {
+                let c_str = self.emit_expr(chan, var_types, ctrls, false);
+                format!("{}.recv()", c_str)
+            }
+            Expr::MakeChan { elem_ty, cap, .. } => {
+                let c_str = cap
+                    .as_deref()
+                    .map(|c| format!("({}) as usize", self.emit_expr(c, var_types, ctrls, false)))
+                    .unwrap_or_else(|| "1usize".to_owned());
+                format!("QgoChan::<{}>::new({})", self.rust_type(elem_ty), c_str)
             }
             Expr::Unary { op, expr: inner, .. } => {
                 let in_str = self.emit_expr(inner, var_types, ctrls, false);
@@ -1574,10 +1856,166 @@ pub fn qgo_assert(cond: bool, msg: &str) {
             "gc_live_bytes" => return "rt_gc_live_bytes()".to_owned(),
             "qpool_recycled_count" => return "rt_qpool_recycled_count()".to_owned(),
             "qpool_peak_qubits" => return "rt_qpool_peak_qubits()".to_owned(),
+            "net_dial" => return format!("qgo_net_rt::dial(&{})", eval_args[0]),
+            "net_dial_tls" => {
+                return format!(
+                    "qgo_net_rt::dial_tls(&{}, {}, {})",
+                    eval_args[0], eval_args[1], eval_args[2]
+                )
+            }
+            "net_listen" => return format!("qgo_net_rt::listen(&{})", eval_args[0]),
+            "net_listen_tls" => {
+                return format!(
+                    "qgo_net_rt::listen_tls(&{}, &{}, &{})",
+                    eval_args[0], eval_args[1], eval_args[2]
+                )
+            }
+            "net_local_addr" => return format!("qgo_net_rt::local_addr({})", eval_args[0]),
+            "net_accept" => return format!("qgo_net_rt::accept({})", eval_args[0]),
+            "net_read" => return format!("qgo_net_rt::read({}, {})", eval_args[0], eval_args[1]),
+            "net_read_all" => return format!("qgo_net_rt::read_all({})", eval_args[0]),
+            "net_write" => return format!("qgo_net_rt::write({}, &{})", eval_args[0], eval_args[1]),
+            "net_close" => return format!("qgo_net_rt::close({})", eval_args[0]),
+            "net_last_error" => return "qgo_net_rt::last_error()".to_owned(),
+            "close" => return format!("{}.close()", eval_args[0]),
+            "panic" => return format!("panic!(\"{{}}\", {})", eval_args[0]),
+            "recover" => return "String::new()".to_owned(),
+            "os_getenv" => return format!("qgo_sys_rt::getenv(&{})", eval_args[0]),
+            "os_setenv" => return format!("qgo_sys_rt::setenv(&{}, &{})", eval_args[0], eval_args[1]),
+            "os_cwd" => return "qgo_sys_rt::cwd()".to_owned(),
+            "os_mkdir_all" => return format!("qgo_sys_rt::mkdir_all(&{})", eval_args[0]),
+            "os_remove" => return format!("qgo_sys_rt::remove(&{})", eval_args[0]),
+            "os_file_exists" => return format!("qgo_sys_rt::file_exists(&{})", eval_args[0]),
+            "os_read_dir" => return format!("qgo_sys_rt::read_dir(&{})", eval_args[0]),
+            "os_exec" => return format!("qgo_sys_rt::exec(&{}, &{})", eval_args[0], eval_args[1]),
+            "time_now_ms" => return "qgo_sys_rt::time_now_ms()".to_owned(),
+            "time_now_ns" => return "qgo_sys_rt::time_now_ns()".to_owned(),
+            "time_sleep_ms" => return format!("qgo_sys_rt::time_sleep_ms({})", eval_args[0]),
+            "crypto_sha256" => return format!("qgo_sys_rt::sha256(&{})", eval_args[0]),
+            "crypto_hmac_sha256" => {
+                return format!("qgo_sys_rt::hmac_sha256(&{}, &{})", eval_args[0], eval_args[1])
+            }
+            "crypto_base64_encode" => return format!("qgo_sys_rt::b64_enc(&{})", eval_args[0]),
+            "crypto_base64_decode" => return format!("qgo_sys_rt::b64_dec(&{})", eval_args[0]),
+            "crypto_random_hex" => return format!("qgo_sys_rt::rand_hex({})", eval_args[0]),
+            "str_to_lower" => return format!("qgo_sys_rt::str_to_lower(&{})", eval_args[0]),
+            "str_to_upper" => return format!("qgo_sys_rt::str_to_upper(&{})", eval_args[0]),
+            "str_index_of" => {
+                return format!("qgo_sys_rt::str_index_of(&{}, &{})", eval_args[0], eval_args[1])
+            }
+            "http_request_raw" => {
+                return format!(
+                    "qgo_net_rt::http_request_raw(&{}, &{}, &{}, &{}, {})",
+                    eval_args[0], eval_args[1], eval_args[2], eval_args[3], eval_args[4]
+                )
+            }
             _ => {}
         }
 
+        if matches!(var_types.get(callee), Some(TypeExpr::Func { .. })) {
+            return format!("({})({})", callee, eval_args.join(", "));
+        }
         format!("qgo_fn_{}({})", callee, eval_args.join(", "))
+    }
+}
+
+fn ast_uses_net(ast: &SourceFile) -> bool {
+    ast_uses_prefix(ast, &["net_", "http_request_raw"])
+}
+
+fn ast_uses_sys(ast: &SourceFile) -> bool {
+    ast_uses_prefix(ast, &["os_", "time_", "crypto_", "str_to_", "str_index_"])
+}
+
+fn ast_uses_prefix(ast: &SourceFile, prefixes: &[&str]) -> bool {
+    for item in &ast.items {
+        if let TopLevelDecl::Func(f) = item {
+            if block_uses_prefix(&f.body, prefixes) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn block_uses_prefix(b: &Block, p: &[&str]) -> bool {
+    b.stmts.iter().any(|s| stmt_uses_prefix(s, p))
+}
+
+fn stmt_uses_prefix(s: &Stmt, p: &[&str]) -> bool {
+    match s {
+        Stmt::Decl { init, .. } | Stmt::MultiDecl { init, .. } => expr_uses_prefix(init, p),
+        Stmt::Assign { target, value, .. } => {
+            expr_uses_prefix(target, p) || expr_uses_prefix(value, p)
+        }
+        Stmt::MultiAssign { targets, value, .. } => {
+            targets.iter().any(|e| expr_uses_prefix(e, p)) || expr_uses_prefix(value, p)
+        }
+        Stmt::Expr { expr, .. } | Stmt::DeferCall { call: expr, .. } | Stmt::Go { call: expr, .. } => {
+            expr_uses_prefix(expr, p)
+        }
+        Stmt::ChanSend { chan, value, .. } => {
+            expr_uses_prefix(chan, p) || expr_uses_prefix(value, p)
+        }
+        Stmt::Select { cases, default_block, .. } => {
+            cases.iter().any(|c| c.body.iter().any(|st| stmt_uses_prefix(st, p)))
+                || default_block
+                    .as_ref()
+                    .map(|d| d.iter().any(|st| stmt_uses_prefix(st, p)))
+                    .unwrap_or(false)
+        }
+        Stmt::If { cond, then_block, else_block, .. } => {
+            expr_uses_prefix(cond, p)
+                || block_uses_prefix(then_block, p)
+                || else_block.as_ref().map(|b| block_uses_prefix(b, p)).unwrap_or(false)
+        }
+        Stmt::For { init, cond, post, body, .. } => {
+            init.as_deref().map(|s| stmt_uses_prefix(s, p)).unwrap_or(false)
+                || cond.as_ref().map(|e| expr_uses_prefix(e, p)).unwrap_or(false)
+                || post.as_deref().map(|s| stmt_uses_prefix(s, p)).unwrap_or(false)
+                || block_uses_prefix(body, p)
+        }
+        Stmt::ForRange { iter, body, .. } => {
+            expr_uses_prefix(iter, p) || block_uses_prefix(body, p)
+        }
+        Stmt::Switch { tag, cases, default_block, .. } => {
+            tag.as_ref().map(|e| expr_uses_prefix(e, p)).unwrap_or(false)
+                || cases.iter().any(|c| {
+                    c.values.iter().any(|e| expr_uses_prefix(e, p))
+                        || c.body.iter().any(|st| stmt_uses_prefix(st, p))
+                })
+                || default_block
+                    .as_ref()
+                    .map(|d| d.iter().any(|st| stmt_uses_prefix(st, p)))
+                    .unwrap_or(false)
+        }
+        Stmt::Return { value, .. } => value.as_ref().map(|e| expr_uses_prefix(e, p)).unwrap_or(false),
+        Stmt::Block(b) => block_uses_prefix(b, p),
+        _ => false,
+    }
+}
+
+fn expr_uses_prefix(e: &Expr, p: &[&str]) -> bool {
+    match e {
+        Expr::Call { callee, args, .. } => {
+            p.iter().any(|pf| callee.starts_with(pf)) || args.iter().any(|a| expr_uses_prefix(a, p))
+        }
+        Expr::MethodCall { receiver, args, .. } => {
+            expr_uses_prefix(receiver, p) || args.iter().any(|a| expr_uses_prefix(a, p))
+        }
+        Expr::Binary { lhs, rhs, .. } => expr_uses_prefix(lhs, p) || expr_uses_prefix(rhs, p),
+        Expr::Unary { expr, .. } | Expr::ChanRecv { chan: expr, .. } => expr_uses_prefix(expr, p),
+        Expr::Index { base, index, .. } => expr_uses_prefix(base, p) || expr_uses_prefix(index, p),
+        Expr::FieldAccess { base, .. } => expr_uses_prefix(base, p),
+        Expr::StructLit { fields, .. } => fields.iter().any(|(_, v)| expr_uses_prefix(v, p)),
+        Expr::SliceLit { elems, .. } | Expr::TupleLit { elems, .. } => {
+            elems.iter().any(|v| expr_uses_prefix(v, p))
+        }
+        Expr::MapLit { entries, .. } => {
+            entries.iter().any(|(k, v)| expr_uses_prefix(k, p) || expr_uses_prefix(v, p))
+        }
+        Expr::FuncLit { body, .. } => block_uses_prefix(body, p),
+        _ => false,
     }
 }
 
@@ -1654,7 +2092,11 @@ fn stmt_touches_var(stmt: &Stmt, var: &str) -> bool {
         }
         Stmt::Break(_) | Stmt::Continue(_) => false,
         Stmt::Block(b) => b.stmts.iter().any(|s| stmt_touches_var(s, var)),
-        Stmt::Expr { expr, .. } => expr_touches_var(expr, var),
+        Stmt::Expr { expr, .. } | Stmt::Go { call: expr, .. } => expr_touches_var(expr, var),
+        Stmt::ChanSend { chan, value, .. } => {
+            expr_touches_var(chan, var) || expr_touches_var(value, var)
+        }
+        Stmt::Select { .. } => false,
     }
 }
 

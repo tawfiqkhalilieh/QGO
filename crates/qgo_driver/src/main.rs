@@ -3,9 +3,11 @@ use std::fs;
 use std::path::PathBuf;
 use std::process;
 use qgo_driver::{
-    build_native_executable, compile_str, debug_trace_str, estimate_surface_code, format_str,
-    generate_docs, init_project, run_main_vm, run_tests_vm, simulate_and_verify, visualize_gif,
-    visualize_svg, DeviceTarget, JobSpec, LocalSimProvider, QpuProvider, TargetBackend,
+    build_native_executable, compile_str, debug_trace_str, discover_project_files,
+    estimate_surface_code, format_str, generate_docs, init_project, run_main_vm, run_tests_vm,
+    simulate_and_verify, visualize_gif, visualize_svg, AzureQuantumProvider, DeviceTarget,
+    IbmQuantumProvider, IonQProvider, JobSpec, LocalSimProvider, QpuProvider, ReplSession,
+    TargetBackend,
 };
 use qgo_lsp::{publish_diagnostics_json, LspServer};
 use qgo_opt::SynthMode;
@@ -17,13 +19,14 @@ fn print_usage() {
     println!("  qgo init     <name>");
     println!("  qgo check    <file.qg>");
     println!("  qgo build    <file.qg> [--target=qasm|qasm2|qir|qir-base|hugr|rs|native] [--device=linear|grid|all-to-all] [-o <out>] [--synth-mode=width|depth]");
-    println!("  qgo run      <file.qg> [--shots=<N>] [--seed=<u64>] [--entry=<func>] [--device=linear|grid|all-to-all] [--noise=<p1>,<p2>] [--synth-mode=width|depth]");
-    println!("  qgo test     <file.qg> [--synth-mode=width|depth]");
+    println!("  qgo run      <file.qg> [--shots=<N>] [--seed=<u64>] [--entry=<func>] [--provider=local|ionq|ibm|azure] [--backend-url=<url>] [--device=linear|grid|all-to-all] [--noise=<p1>,<p2>]");
+    println!("  qgo test     [file.qg | ./. | ./...] [--synth-mode=width|depth]");
     println!("  qgo estimate <file.qg> [--surface-code] [--synth-mode=width|depth]");
     println!("  qgo debug    <file.qg> [func_name] [--synth-mode=width|depth]");
     println!("  qgo doc      <file.qg>");
     println!("  qgo viz      <file.qg> [func_name] [--format=gif|svg] [-o <out>]");
     println!("  qgo fmt      <file.qg> [-w|--check]");
+    println!("  qgo repl");
     println!("  qgo lsp      [--stdio | <file.qg>]");
     println!("  qgo --version | --help");
 }
@@ -72,6 +75,16 @@ fn main() {
         return;
     }
 
+    // `qgo repl` interactive quantum-classical session
+    if subcmd == "repl" {
+        let mut repl = ReplSession::new();
+        if let Err(e) = repl.run_stdio() {
+            eprintln!("qgo repl error: {}", e);
+            process::exit(1);
+        }
+        return;
+    }
+
     // `qgo lsp --stdio` does not require a filepath
     if subcmd == "lsp" && (args.len() == 2 || args.iter().any(|a| a == "--stdio")) {
         let mut srv = LspServer::new();
@@ -82,10 +95,60 @@ fn main() {
         return;
     }
 
-    if args.len() < 3 {
-        print_usage();
-        process::exit(1);
-    }
+    // Project-mode discovery when `check`/`test`/`build`/`run` is called with no path or `.` / `./...`
+    let (filepath_owned, flag_start) = if matches!(subcmd, "check" | "test" | "build" | "run")
+        && (args.len() == 2 || args[2].starts_with('-') || args[2] == "." || args[2] == "./...")
+    {
+        let raw_arg = if args.len() > 2 && !args[2].starts_with('-') {
+            Some(args[2].as_str())
+        } else {
+            None
+        };
+        let files = match discover_project_files(raw_arg) {
+            Ok(fs) => fs,
+            Err(e) => {
+                eprintln!("error: {}", e);
+                process::exit(1);
+            }
+        };
+        if raw_arg == Some("./...") && matches!(subcmd, "check" | "test") {
+            let mut failed = false;
+            for f in files {
+                let fp = f.to_string_lossy().to_string();
+                let Ok(s) = fs::read_to_string(&f) else { continue };
+                match compile_str(&fp, &s, TargetBackend::OpenQasm3, SynthMode::Width) {
+                    Ok(out) => {
+                        if subcmd == "check" {
+                            println!("[OK] {} ({} funcs)", fp, out.mir.funcs.len());
+                        } else if let Err(e) = simulate_and_verify(&out.mir) {
+                            eprintln!("[FAIL] {}: {}", fp, e);
+                            failed = true;
+                        } else {
+                            println!("[PASS] {}", fp);
+                        }
+                    }
+                    Err((sm, diags)) => {
+                        for d in diags {
+                            eprint!("{}", d.render(&sm));
+                        }
+                        failed = true;
+                    }
+                }
+            }
+            if failed {
+                process::exit(1);
+            }
+            return;
+        }
+        let fstart = if raw_arg.is_some() { 3 } else { 2 };
+        (files[0].to_string_lossy().to_string(), fstart)
+    } else {
+        if args.len() < 3 {
+            print_usage();
+            process::exit(1);
+        }
+        (args[2].clone(), 3)
+    };
 
     if subcmd == "init" {
         let name = &args[2];
@@ -98,7 +161,7 @@ fn main() {
         return;
     }
 
-    let filepath = &args[2];
+    let filepath = filepath_owned.as_str();
     let mut target = TargetBackend::OpenQasm3;
     let mut synth_mode = SynthMode::Width;
     let mut native_bin = false;
@@ -108,12 +171,14 @@ fn main() {
     let mut entry_func: Option<String> = None;
     let mut device_flag: Option<String> = None;
     let mut noise_flag: Option<NoiseModel> = None;
+    let mut provider_flag = "local".to_string();
+    let mut backend_url: Option<String> = None;
     let mut surface_code = false;
     let mut viz_format = "gif".to_string();
     let mut fmt_write = false;
     let mut fmt_check = false;
 
-    let mut i = 3;
+    let mut i = flag_start;
     while i < args.len() {
         let arg = &args[i];
         if arg == "--target=qir" {
@@ -147,6 +212,10 @@ fn main() {
             device_flag = Some(v.to_string());
         } else if let Some(v) = arg.strip_prefix("--noise=") {
             noise_flag = parse_noise_flag(v);
+        } else if let Some(v) = arg.strip_prefix("--provider=") {
+            provider_flag = v.to_string();
+        } else if let Some(v) = arg.strip_prefix("--backend-url=") {
+            backend_url = Some(v.to_string());
         } else if arg == "--surface-code" {
             surface_code = true;
         } else if let Some(v) = arg.strip_prefix("--format=") {
@@ -242,7 +311,8 @@ fn main() {
         },
         "run" => match compile_str(filepath, &src, target, synth_mode) {
             Ok(out) => {
-                if let Some(n_shots) = shots {
+                if shots.is_some() || provider_flag != "local" {
+                    let n_shots = shots.unwrap_or(1024);
                     let total_q = out.resources.logical_qubits + out.resources.ancilla_qubits;
                     let device = device_flag
                         .as_deref()
@@ -254,8 +324,31 @@ fn main() {
                         device,
                         noise: noise_flag,
                     };
-                    let provider = LocalSimProvider;
-                    match provider.submit(&out.mir, &spec) {
+                    let res = match provider_flag.as_str() {
+                        "ionq" => {
+                            let mut p = IonQProvider::from_env();
+                            if let Some(u) = backend_url {
+                                p.base_url = u;
+                            }
+                            p.submit(&out.mir, &spec)
+                        }
+                        "ibm" => {
+                            let mut p = IbmQuantumProvider::from_env();
+                            if let Some(u) = backend_url {
+                                p.base_url = u;
+                            }
+                            p.submit(&out.mir, &spec)
+                        }
+                        "azure" => {
+                            let mut p = AzureQuantumProvider::from_env();
+                            if let Some(u) = backend_url {
+                                p.base_url = u;
+                            }
+                            p.submit(&out.mir, &spec)
+                        }
+                        _ => LocalSimProvider.submit(&out.mir, &spec),
+                    };
+                    match res {
                         Ok(res) => {
                             println!(
                                 "=== QGo Shot Sampling: `{}` ({} shots, backend={}, swaps={}) ===",

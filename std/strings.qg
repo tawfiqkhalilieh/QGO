@@ -1,0 +1,49 @@
+package strings
+
+func ToLower(s string) string {
+    return str_to_lower(s)
+}
+
+func ToUpper(s string) string {
+    return str_to_upper(s)
+}
+
+func Index(s string, sub string) int {
+    return str_index_of(s, sub)
+}
+
+func Contains(s string, sub string) bool {
+    return contains(s, sub)
+}
+
+func HasPrefix(s string, pfx string) bool {
+    return starts_with(s, pfx)
+}
+
+func HasSuffix(s string, sfx string) bool {
+    return ends_with(s, sfx)
+}
+
+func TrimSpace(s string) string {
+    return trim(s)
+}
+
+func Split(s string, sep string) []string {
+    return split(s, sep)
+}
+
+func Join(parts []string, sep string) string {
+    return join(parts, sep)
+}
+
+func ReplaceAll(s string, old string, repl string) string {
+    return replace(s, old, repl)
+}
+
+func Repeat(s string, count int) string {
+    out := ""
+    for i := 0; i < count; i++ {
+        out = format(out, s)
+    }
+    return out
+}

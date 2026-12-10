@@ -1,0 +1,25 @@
+package errors
+
+// Error is the idiomatic Go-style error interface checked structurally by QGo HIR (E0315).
+type Error interface {
+    Error() string
+}
+
+// BasicError is a concrete error struct satisfying the `Error` interface.
+type BasicError struct {
+    Msg string
+}
+
+func (e BasicError) Error() string {
+    return e.Msg
+}
+
+// New constructs a BasicError with message `msg`.
+func New(msg string) BasicError {
+    return BasicError{Msg: msg}
+}
+
+// IsEmpty returns true when an error message string is empty.
+func IsEmpty(err string) bool {
+    return len(err) == 0
+}

@@ -17,7 +17,7 @@ QGo combines the clean ergonomics of Go (`package`, `import`, `func`, `:=`, `def
 | [**Language Specification (`LANGUAGE_SPEC.md`)**](./LANGUAGE_SPEC.md) | Complete lexical rules, Automatic Semicolon Insertion (ASI), linear quantum types, purity modifiers (`qfree`, `unitary`), `defer adj`, `ctrl`/`adj` modifiers, quantum conditionals, built-ins, and formal EBNF grammar. |
 | [**Quantum Memory Model (`QUANTUM_MEMORY_MODEL.md`)**](./QUANTUM_MEMORY_MODEL.md) | Deep dive into QGo's linear quantum memory lifecycle, Physical Qubit Pool / Ancilla Recycling Allocator, Classical Tri-Color Mark-and-Sweep GC, reduced density matrix purity $\text{Tr}(\rho_q^2)$, Bloch vector telemetry, `E0400`–`E0403` compile-time diagnostics, and animated GIF memory traces. |
 | [**Quantum Algorithms Guide (`ALGORITHMS_GUIDE.md`)**](./ALGORITHMS_GUIDE.md) | Mathematical foundations, QGo source walkthroughs, resource estimates, and animated quantum memory GIFs for all 13 standard library quantum algorithms & memory benchmarks in [`std/`](../std/). |
-| [**Compiler Architecture (`COMPILER_ARCHITECTURE.md`)**](./COMPILER_ARCHITECTURE.md) | Internals of the 11-crate Rust workspace, HIR/MIR lowering, optimization passes, OpenQASM 3.0 / QIR / HUGR / Rust AOT backends, simulators (`StatevectorSim`, `StabilizerSim`, `QGoVM`), and 3-stage self-hosting bootstrap verification. |
+| [**Compiler Architecture (`COMPILER_ARCHITECTURE.md`)**](./COMPILER_ARCHITECTURE.md) | Internals of the 13-crate zero-dependency Rust workspace (`qgo_pkg`, `qgo_transpile`, `qgo_lsp`, HIR/MIR/Opt, OpenQASM 2/3, QIR, HUGR v1, Rust AOT, parallel Statevector/Stabilizer/DensityMatrix/MPS/Autodiff, `QGoVM` concurrency & HTTPS, `qgo repl`), and 3-stage self-hosting bootstrap verification. |
 
 ---
 

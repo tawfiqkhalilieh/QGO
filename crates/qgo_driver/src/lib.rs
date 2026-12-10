@@ -8,11 +8,18 @@ use qgo_codegen_qir::{emit_hugr_json, emit_qir_llvm, emit_qir_llvm_with_profile,
 use qgo_hir::{check_module, HirModule};
 use qgo_mir::{lower_to_mir, MirModule};
 use qgo_opt::{estimate_resources, optimize_module, ResourceReport, SynthMode};
+pub mod cloud_qpu;
 pub mod provider;
+pub mod repl;
 
+pub use cloud_qpu::{AzureQuantumProvider, IbmQuantumProvider, IonQProvider};
 pub use provider::{JobResult, JobSpec, LocalSimProvider, OpenQasmExportProvider, QirExportProvider, QpuProvider};
+pub use repl::ReplSession;
 pub use qgo_opt::{estimate_surface_code, SurfaceCodeEstimate};
-pub use qgo_pkg::{resolve_package_imports, BuildFingerprint, DepSpec, PackageManifest};
+pub use qgo_pkg::{
+    discover_project_files, resolve_package_imports, BuildCache, BuildFingerprint, DepSpec,
+    PackageManifest,
+};
 use qgo_sim::{
     format_debug_trace, render_circuit_svg, render_trace_gif, trace_func_memory, QGoVM,
     StabilizerSim, StatevectorSim,

@@ -1,7 +1,7 @@
 {
   "name": "qgo-language",
   "displayName": "QGo Quantum Programming Language",
-  "description": "Syntax highlighting and LSP integration for QGo (.qg) quantum-classical programs",
+  "description": "Syntax highlighting and JSON-RPC 2.0 LSP integration (diagnostics, static quantum resource hover, go-to-definition, E0401 quick-fixes, formatting) for QGo (.qg)",
   "version": "1.0.0",
   "publisher": "qgo-lang",
   "engines": {
@@ -10,6 +10,22 @@
   "categories": [
     "Programming Languages"
   ],
+  "activationEvents": [
+    "onLanguage:qgo"
+  ],
+  "main": "./out/extension.js",
+  "scripts": {
+    "compile": "tsc -p ./",
+    "watch": "tsc -watch -p ./"
+  },
+  "dependencies": {
+    "vscode-languageclient": "^9.0.1"
+  },
+  "devDependencies": {
+    "@types/node": "^20.0.0",
+    "@types/vscode": "^1.80.0",
+    "typescript": "^5.4.0"
+  },
   "contributes": {
     "languages": [
       {
@@ -25,6 +41,16 @@
         "scopeName": "source.qgo",
         "path": "./syntaxes/qgo.tmLanguage.json"
       }
-    ]
+    ],
+    "configuration": {
+      "title": "QGo",
+      "properties": {
+        "qgo.serverPath": {
+          "type": "string",
+          "default": "",
+          "description": "Optional path to the `qgo` compiler binary (defaults to ~/.qgo/bin/qgo or `qgo` on PATH)."
+        }
+      }
+    }
   }
 }

@@ -2,8 +2,10 @@
 //! Executes full QGo programs (classical structs, slices, strings, loops, recursion, file I/O)
 //! tightly coupled with the live `StatevectorSim` quantum statevector engine.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs;
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread;
 use qgo_mir::{
     apply_controls_to_stmt, invert_stmts, MirGateKind, MirStmt, QubitWire,
 };
@@ -17,6 +19,78 @@ use qgo_syntax::{
 use crate::gc::{ClassicalHeapGC, GcHandle};
 use crate::StatevectorSim;
 
+/// Bounded/unbuffered Go-style thread-safe channel shared across `go` goroutines.
+#[derive(Debug)]
+pub struct QgoChannel {
+    state: Mutex<(VecDeque<VmVal>, bool)>,
+    cap: usize,
+    cvar: Condvar,
+}
+
+impl QgoChannel {
+    pub fn new(cap: usize) -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new((VecDeque::new(), false)),
+            cap: cap.max(1),
+            cvar: Condvar::new(),
+        })
+    }
+
+    pub fn send(&self, val: VmVal) -> Result<(), String> {
+        let mut st = self.state.lock().unwrap();
+        while !st.1 && st.0.len() >= self.cap {
+            st = self.cvar.wait(st).unwrap();
+        }
+        if st.1 {
+            return Err("send on closed channel".to_string());
+        }
+        st.0.push_back(val);
+        self.cvar.notify_all();
+        Ok(())
+    }
+
+    pub fn try_send(&self, val: VmVal) -> Result<bool, String> {
+        let mut st = self.state.lock().unwrap();
+        if st.1 {
+            return Err("send on closed channel".to_string());
+        }
+        if st.0.len() >= self.cap {
+            return Ok(false);
+        }
+        st.0.push_back(val);
+        self.cvar.notify_all();
+        Ok(true)
+    }
+
+    pub fn recv(&self) -> Option<VmVal> {
+        let mut st = self.state.lock().unwrap();
+        while st.0.is_empty() && !st.1 {
+            st = self.cvar.wait(st).unwrap();
+        }
+        let v = st.0.pop_front();
+        self.cvar.notify_all();
+        v
+    }
+
+    pub fn try_recv(&self) -> Option<Option<VmVal>> {
+        let mut st = self.state.lock().unwrap();
+        if let Some(v) = st.0.pop_front() {
+            self.cvar.notify_all();
+            return Some(Some(v));
+        }
+        if st.1 {
+            return Some(None);
+        }
+        None
+    }
+
+    pub fn close(&self) {
+        let mut st = self.state.lock().unwrap();
+        st.1 = true;
+        self.cvar.notify_all();
+    }
+}
+
 /// Runtime value in the Hybrid Classical-Quantum Virtual Machine (`QGoVM`).
 #[derive(Debug, Clone)]
 pub enum VmVal {
@@ -28,6 +102,7 @@ pub enum VmVal {
     Str(String),
     Slice(Vec<VmVal>, Option<GcHandle>),
     Map(HashMap<String, VmVal>),
+    Chan(Arc<QgoChannel>),
     Tuple(Vec<VmVal>),
     Closure {
         params: Vec<String>,
@@ -146,6 +221,7 @@ impl VmVal {
                 let s: Vec<String> = pairs.into_iter().map(|(k, v)| format!("{}: {}", k, v.as_str())).collect();
                 format!("map[{}]", s.join(", "))
             }
+            VmVal::Chan(_) => "<chan>".to_owned(),
             VmVal::Tuple(items) => {
                 let parts: Vec<String> = items.iter().map(|v| v.as_str()).collect();
                 format!("({})", parts.join(", "))
@@ -177,7 +253,7 @@ impl VmVal {
 }
 
 #[derive(Debug, Clone)]
-enum FlowSignal {
+pub enum FlowSignal {
     None,
     Return(VmVal),
     Break,
@@ -193,10 +269,12 @@ pub struct QGoVM {
     pub funcs: HashMap<String, FuncDecl>,
     pub sim: StatevectorSim,
     pub gc: ClassicalHeapGC,
+    pub net: Arc<Mutex<crate::net::NetRuntime>>,
     pub call_frame_stack: Vec<HashMap<String, VmVal>>,
     pub synth_mode: SynthMode,
     pub stdout: String,
     pub cli_args: Vec<String>,
+    pub active_panic: Option<String>,
     next_qreg_id: usize,
     /// When `Some`, quantum gates are recorded into this buffer (for `adj` / `ctrl` transform)
     /// before being committed to `self.sim`.
@@ -214,10 +292,12 @@ impl QGoVM {
             funcs: HashMap::new(),
             sim: StatevectorSim::new(),
             gc: ClassicalHeapGC::new(),
+            net: Arc::new(Mutex::new(crate::net::NetRuntime::new())),
             call_frame_stack: Vec::new(),
             synth_mode,
             stdout: String::new(),
             cli_args: Vec::new(),
+            active_panic: None,
             next_qreg_id: 0,
             recording_stack: Vec::new(),
             defer_stack: Vec::new(),
@@ -418,12 +498,28 @@ impl QGoVM {
         }
 
         self.defer_stack.push(Vec::new());
-        let sig = self.exec_block(&func.body, &mut vars)?;
+        let body_res = self.exec_block(&func.body, &mut vars);
         if let Some(defers) = self.defer_stack.pop() {
             for call_expr in defers.into_iter().rev() {
                 let _ = self.eval_expr(&call_expr, &mut vars)?;
             }
         }
+        let sig = match body_res {
+            Ok(s) => s,
+            Err(e) if e.starts_with("__QGO_PANIC__:") => {
+                if self.active_panic.is_none() {
+                    let default_ret = func
+                        .ret_ty
+                        .as_ref()
+                        .map(|t| self.default_val_for_type(t))
+                        .unwrap_or(VmVal::Void);
+                    FlowSignal::Return(default_ret)
+                } else {
+                    return Err(e);
+                }
+            }
+            Err(e) => return Err(e),
+        };
         let ret_val = match sig {
             FlowSignal::Return(v) => v,
             _ => VmVal::Void,
@@ -526,7 +622,7 @@ impl QGoVM {
         Ok(FlowSignal::None)
     }
 
-    fn exec_stmt(
+    pub fn exec_stmt(
         &mut self,
         stmt: &Stmt,
         vars: &mut HashMap<String, VmVal>,
@@ -614,6 +710,138 @@ impl QGoVM {
                     frame_defers.push(call.clone());
                 }
                 Ok(FlowSignal::None)
+            }
+            Stmt::Go { call, .. } => {
+                let (callee_name, eval_args, closure_opt) = match call {
+                    Expr::Call { callee, args, .. } => {
+                        let mut ea = Vec::with_capacity(args.len());
+                        for a in args {
+                            ea.push(self.eval_expr(a, vars)?);
+                        }
+                        let clos = vars.get(callee).cloned();
+                        (callee.clone(), ea, clos)
+                    }
+                    Expr::MethodCall {
+                        receiver,
+                        method,
+                        args,
+                        ..
+                    } => {
+                        let recv = self.eval_expr(receiver, vars)?;
+                        let mut ea = vec![recv.clone()];
+                        for a in args {
+                            ea.push(self.eval_expr(a, vars)?);
+                        }
+                        let fname = if let VmVal::Struct(sname, _, _) = &recv {
+                            format!("{}__{}", sname, method)
+                        } else {
+                            method.clone()
+                        };
+                        (fname, ea, None)
+                    }
+                    _ => return Ok(FlowSignal::None),
+                };
+
+                let mut child_vm = QGoVM {
+                    consts: self.consts.clone(),
+                    const_uints: self.const_uints.clone(),
+                    structs: self.structs.clone(),
+                    funcs: self.funcs.clone(),
+                    sim: StatevectorSim::new(),
+                    gc: ClassicalHeapGC::new(),
+                    net: Arc::clone(&self.net),
+                    call_frame_stack: Vec::new(),
+                    synth_mode: self.synth_mode,
+                    stdout: String::new(),
+                    cli_args: self.cli_args.clone(),
+                    active_panic: None,
+                    next_qreg_id: 0,
+                    recording_stack: Vec::new(),
+                    defer_stack: Vec::new(),
+                };
+                thread::spawn(move || {
+                    if let Some(VmVal::Closure {
+                        params,
+                        body,
+                        mut env,
+                    }) = closure_opt
+                    {
+                        for (p, v) in params.iter().zip(eval_args.into_iter()) {
+                            env.insert(p.clone(), v);
+                        }
+                        let _ = child_vm.exec_block(&body, &mut env);
+                    } else {
+                        let _ = child_vm.call_function(&callee_name, eval_args);
+                    }
+                });
+                Ok(FlowSignal::None)
+            }
+            Stmt::ChanSend { chan, value, .. } => {
+                let ch = self.eval_expr(chan, vars)?;
+                let val = self.eval_expr(value, vars)?;
+                if let VmVal::Chan(c) = ch {
+                    c.send(val)?;
+                    Ok(FlowSignal::None)
+                } else {
+                    Err("cannot send on non-channel value".to_string())
+                }
+            }
+            Stmt::Select {
+                cases,
+                default_block,
+                ..
+            } => {
+                loop {
+                    for c in cases {
+                        match &c.kind {
+                            qgo_syntax::SelectCaseKind::Recv { var, chan } => {
+                                if let VmVal::Chan(ch) = self.eval_expr(chan, vars)? {
+                                    if let Some(opt_val) = ch.try_recv() {
+                                        if let Some(vn) = var {
+                                            if vn != "_" {
+                                                vars.insert(
+                                                    vn.clone(),
+                                                    opt_val.unwrap_or(VmVal::Void),
+                                                );
+                                            }
+                                        }
+                                        for s in &c.body {
+                                            let sig = self.exec_stmt(s, vars)?;
+                                            if !matches!(sig, FlowSignal::None) {
+                                                return Ok(sig);
+                                            }
+                                        }
+                                        return Ok(FlowSignal::None);
+                                    }
+                                }
+                            }
+                            qgo_syntax::SelectCaseKind::Send { chan, value } => {
+                                if let VmVal::Chan(ch) = self.eval_expr(chan, vars)? {
+                                    let val = self.eval_expr(value, vars)?;
+                                    if ch.try_send(val)? {
+                                        for s in &c.body {
+                                            let sig = self.exec_stmt(s, vars)?;
+                                            if !matches!(sig, FlowSignal::None) {
+                                                return Ok(sig);
+                                            }
+                                        }
+                                        return Ok(FlowSignal::None);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Some(def) = default_block {
+                        for s in def {
+                            let sig = self.exec_stmt(s, vars)?;
+                            if !matches!(sig, FlowSignal::None) {
+                                return Ok(sig);
+                            }
+                        }
+                        return Ok(FlowSignal::None);
+                    }
+                    thread::sleep(std::time::Duration::from_millis(1));
+                }
             }
             Stmt::Switch {
                 tag,
@@ -1072,6 +1300,12 @@ impl QGoVM {
                     Ok(v.clone())
                 } else if let Some(c) = self.consts.get(name) {
                     Ok(c.clone())
+                } else if let Some(f) = self.funcs.get(name) {
+                    Ok(VmVal::Closure {
+                        params: f.params.iter().map(|p| p.name.clone()).collect(),
+                        body: f.body.clone(),
+                        env: HashMap::new(),
+                    })
                 } else {
                     Err(format!("undefined variable `{}`", name))
                 }
@@ -1235,6 +1469,21 @@ impl QGoVM {
                 } else {
                     Ok(VmVal::Void)
                 }
+            }
+            Expr::ChanRecv { chan, .. } => {
+                let cv = self.eval_expr(chan, vars)?;
+                if let VmVal::Chan(c) = cv {
+                    Ok(c.recv().unwrap_or(VmVal::Void))
+                } else {
+                    Err("cannot receive from non-channel value".to_string())
+                }
+            }
+            Expr::MakeChan { cap, .. } => {
+                let capacity = match cap {
+                    Some(ce) => self.eval_expr(ce, vars)?.as_int().max(1) as usize,
+                    None => 1,
+                };
+                Ok(VmVal::Chan(QgoChannel::new(capacity)))
             }
             Expr::Unary { op, expr: inner, .. } => {
                 let v = self.eval_expr(inner, vars)?;
@@ -1842,6 +2091,174 @@ impl QGoVM {
                 let ok = fs::write(&path, content).is_ok();
                 return Ok(VmVal::Bool(ok));
             }
+            "net_dial" => {
+                let addr = args.first().map(|v| v.as_str()).unwrap_or_default();
+                return Ok(VmVal::Int(self.net.lock().unwrap().dial(&addr)));
+            }
+            "net_dial_tls" => {
+                let host = args.first().map(|v| v.as_str()).unwrap_or_default();
+                let port = args.get(1).map(|v| v.as_int()).unwrap_or(443);
+                let insecure = args.get(2).map(|v| v.as_bool()).unwrap_or(false);
+                return Ok(VmVal::Int(
+                    self.net.lock().unwrap().dial_tls(&host, port, insecure),
+                ));
+            }
+            "net_listen" => {
+                let addr = args.first().map(|v| v.as_str()).unwrap_or_default();
+                return Ok(VmVal::Int(self.net.lock().unwrap().listen(&addr)));
+            }
+            "net_listen_tls" => {
+                let addr = args.first().map(|v| v.as_str()).unwrap_or_default();
+                let cert = args.get(1).map(|v| v.as_str()).unwrap_or_default();
+                let key = args.get(2).map(|v| v.as_str()).unwrap_or_default();
+                return Ok(VmVal::Int(
+                    self.net.lock().unwrap().listen_tls(&addr, &cert, &key),
+                ));
+            }
+            "net_local_addr" => {
+                let id = args.first().map(|v| v.as_int()).unwrap_or(-1);
+                return Ok(VmVal::Str(self.net.lock().unwrap().local_addr(id)));
+            }
+            "net_accept" => {
+                let id = args.first().map(|v| v.as_int()).unwrap_or(-1);
+                return Ok(VmVal::Int(self.net.lock().unwrap().accept(id)));
+            }
+            "net_read" => {
+                let id = args.first().map(|v| v.as_int()).unwrap_or(-1);
+                let max_b = args.get(1).map(|v| v.as_int().max(1) as usize).unwrap_or(4096);
+                return Ok(VmVal::Str(self.net.lock().unwrap().read(id, max_b)));
+            }
+            "net_read_all" => {
+                let id = args.first().map(|v| v.as_int()).unwrap_or(-1);
+                return Ok(VmVal::Str(self.net.lock().unwrap().read_all(id)));
+            }
+            "net_write" => {
+                let id = args.first().map(|v| v.as_int()).unwrap_or(-1);
+                let data = args.get(1).map(|v| v.as_str()).unwrap_or_default();
+                return Ok(VmVal::Int(self.net.lock().unwrap().write(id, &data)));
+            }
+            "net_close" => {
+                let id = args.first().map(|v| v.as_int()).unwrap_or(-1);
+                return Ok(VmVal::Bool(self.net.lock().unwrap().close(id)));
+            }
+            "net_last_error" => {
+                return Ok(VmVal::Str(self.net.lock().unwrap().last_error.clone()));
+            }
+            "http_request_raw" => {
+                let method = args.first().map(|v| v.as_str()).unwrap_or_else(|| "GET".into());
+                let url = args.get(1).map(|v| v.as_str()).unwrap_or_default();
+                let headers = args.get(2).map(|v| v.as_str()).unwrap_or_default();
+                let body = args.get(3).map(|v| v.as_str()).unwrap_or_default();
+                let insecure = args.get(4).map(|v| v.as_bool()).unwrap_or(false);
+                let res = self
+                    .net
+                    .lock()
+                    .unwrap()
+                    .http_request_raw(&method, &url, &headers, &body, insecure);
+                let items = res.into_iter().map(VmVal::Str).collect();
+                return Ok(self.alloc_slice_val(items));
+            }
+            "close" => {
+                if let Some(VmVal::Chan(ch)) = args.first() {
+                    ch.close();
+                }
+                return Ok(VmVal::Void);
+            }
+            "panic" => {
+                let msg = args
+                    .first()
+                    .map(|v| v.as_str())
+                    .unwrap_or_else(|| "panic".to_string());
+                self.active_panic = Some(msg.clone());
+                return Err(format!("__QGO_PANIC__:{}", msg));
+            }
+            "recover" => {
+                let msg = self.active_panic.take().unwrap_or_default();
+                return Ok(VmVal::Str(msg));
+            }
+            "os_getenv" => {
+                let k = args.first().map(|v| v.as_str()).unwrap_or_default();
+                return Ok(VmVal::Str(crate::sys_rt::os_getenv(&k)));
+            }
+            "os_setenv" => {
+                let k = args.first().map(|v| v.as_str()).unwrap_or_default();
+                let v = args.get(1).map(|v| v.as_str()).unwrap_or_default();
+                return Ok(VmVal::Bool(crate::sys_rt::os_setenv(&k, &v)));
+            }
+            "os_cwd" => return Ok(VmVal::Str(crate::sys_rt::os_cwd())),
+            "os_mkdir_all" => {
+                let p = args.first().map(|v| v.as_str()).unwrap_or_default();
+                return Ok(VmVal::Bool(crate::sys_rt::os_mkdir_all(&p)));
+            }
+            "os_remove" => {
+                let p = args.first().map(|v| v.as_str()).unwrap_or_default();
+                return Ok(VmVal::Bool(crate::sys_rt::os_remove(&p)));
+            }
+            "os_file_exists" => {
+                let p = args.first().map(|v| v.as_str()).unwrap_or_default();
+                return Ok(VmVal::Bool(crate::sys_rt::os_file_exists(&p)));
+            }
+            "os_read_dir" => {
+                let p = args.first().map(|v| v.as_str()).unwrap_or_default();
+                let items = crate::sys_rt::os_read_dir(&p)
+                    .into_iter()
+                    .map(VmVal::Str)
+                    .collect();
+                return Ok(self.alloc_slice_val(items));
+            }
+            "os_exec" => {
+                let cmd = args.first().map(|v| v.as_str()).unwrap_or_default();
+                let argv: Vec<String> = match args.get(1) {
+                    Some(VmVal::Slice(vs, _)) => vs.iter().map(|v| v.as_str()).collect(),
+                    _ => Vec::new(),
+                };
+                let items = crate::sys_rt::os_exec(&cmd, &argv)
+                    .into_iter()
+                    .map(VmVal::Str)
+                    .collect();
+                return Ok(self.alloc_slice_val(items));
+            }
+            "time_now_ms" => return Ok(VmVal::Int(crate::sys_rt::time_now_ms())),
+            "time_now_ns" => return Ok(VmVal::Int(crate::sys_rt::time_now_ns())),
+            "time_sleep_ms" => {
+                let ms = args.first().map(|v| v.as_int()).unwrap_or(0);
+                crate::sys_rt::time_sleep_ms(ms);
+                return Ok(VmVal::Void);
+            }
+            "crypto_sha256" => {
+                let s = args.first().map(|v| v.as_str()).unwrap_or_default();
+                return Ok(VmVal::Str(crate::sys_rt::sha256_hex(&s)));
+            }
+            "crypto_hmac_sha256" => {
+                let k = args.first().map(|v| v.as_str()).unwrap_or_default();
+                let d = args.get(1).map(|v| v.as_str()).unwrap_or_default();
+                return Ok(VmVal::Str(crate::sys_rt::hmac_sha256_hex(&k, &d)));
+            }
+            "crypto_base64_encode" => {
+                let s = args.first().map(|v| v.as_str()).unwrap_or_default();
+                return Ok(VmVal::Str(crate::sys_rt::base64_encode(&s)));
+            }
+            "crypto_base64_decode" => {
+                let s = args.first().map(|v| v.as_str()).unwrap_or_default();
+                return Ok(VmVal::Str(crate::sys_rt::base64_decode(&s)));
+            }
+            "crypto_random_hex" => {
+                let n = args.first().map(|v| v.as_int().max(0) as usize).unwrap_or(16);
+                return Ok(VmVal::Str(crate::sys_rt::random_hex(n)));
+            }
+            "str_to_lower" => {
+                let s = args.first().map(|v| v.as_str()).unwrap_or_default();
+                return Ok(VmVal::Str(s.to_lowercase()));
+            }
+            "str_to_upper" => {
+                let s = args.first().map(|v| v.as_str()).unwrap_or_default();
+                return Ok(VmVal::Str(s.to_uppercase()));
+            }
+            "str_index_of" => {
+                let s = args.first().map(|v| v.as_str()).unwrap_or_default();
+                let sub = args.get(1).map(|v| v.as_str()).unwrap_or_default();
+                return Ok(VmVal::Int(crate::sys_rt::str_index_of(&s, &sub)));
+            }
             "args" => {
                 let items = self
                     .cli_args
@@ -1999,7 +2416,11 @@ fn stmt_touches_ident(stmt: &Stmt, var: &str) -> bool {
         }
         Stmt::Break(_) | Stmt::Continue(_) => false,
         Stmt::Block(b) => b.stmts.iter().any(|s| stmt_touches_ident(s, var)),
-        Stmt::Expr { expr, .. } => expr_touches_ident(expr, var),
+        Stmt::Expr { expr, .. } | Stmt::Go { call: expr, .. } => expr_touches_ident(expr, var),
+        Stmt::ChanSend { chan, value, .. } => {
+            expr_touches_ident(chan, var) || expr_touches_ident(value, var)
+        }
+        Stmt::Select { .. } => false,
     }
 }
 

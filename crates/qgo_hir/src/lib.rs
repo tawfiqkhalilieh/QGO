@@ -33,6 +33,7 @@ pub enum Ty {
     Array(usize, Box<Ty>),
     Slice(Box<Ty>),
     Map(Box<Ty>, Box<Ty>),
+    Chan(Box<Ty>),
     Tuple(Vec<Ty>),
     Func {
         params: Vec<Ty>,
@@ -129,6 +130,7 @@ impl std::fmt::Display for Ty {
             Ty::Array(n, t) => write!(f, "[{}]{}", n, t),
             Ty::Slice(t) => write!(f, "[]{}", t),
             Ty::Map(k, v) => write!(f, "map[{}]{}", k, v),
+            Ty::Chan(inner) => write!(f, "chan {}", inner),
             Ty::Tuple(ts) => {
                 let ps: Vec<String> = ts.iter().map(|t| t.to_string()).collect();
                 write!(f, "({})", ps.join(", "))
@@ -164,6 +166,7 @@ pub fn types_compatible(expected: &Ty, actual: &Ty) -> bool {
         (Ty::Slice(a), Ty::Slice(b)) => types_compatible(a, b),
         (Ty::Array(n1, a), Ty::Array(n2, b)) => n1 == n2 && types_compatible(a, b),
         (Ty::Map(k1, v1), Ty::Map(k2, v2)) => types_compatible(k1, k2) && types_compatible(v1, v2),
+        (Ty::Chan(a), Ty::Chan(b)) => types_compatible(a, b),
         (Ty::Tuple(a), Ty::Tuple(b)) => {
             a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| types_compatible(x, y))
         }
@@ -477,6 +480,28 @@ pub fn check_module(raw_ast: &SourceFile) -> (HirModule, Vec<Diagnostic>) {
         }
     }
 
+    // 1c. Collect interface definitions for structural satisfaction checking (E0315)
+    let mut interfaces: HashMap<String, Vec<(String, Vec<Ty>, Ty)>> = HashMap::new();
+    for item in &ast.items {
+        if let TopLevelDecl::Interface(iface) = item {
+            let mut methods = Vec::new();
+            for m in &iface.methods {
+                let mparams = m
+                    .params
+                    .iter()
+                    .map(|p| resolve_type(p, &consts, &mut diags, m.span))
+                    .collect();
+                let mret = m
+                    .ret_ty
+                    .as_ref()
+                    .map(|r| resolve_type(r, &consts, &mut diags, m.span))
+                    .unwrap_or(Ty::Void);
+                methods.push((m.name.clone(), mparams, mret));
+            }
+            interfaces.insert(iface.name.clone(), methods);
+        }
+    }
+
     // 2. Collect top-level function signatures and detect duplicate declarations
     let mut seen_funcs: HashMap<String, Span> = HashMap::new();
     for item in &ast.items {
@@ -544,6 +569,7 @@ pub fn check_module(raw_ast: &SourceFile) -> (HirModule, Vec<Diagnostic>) {
                 consts: &consts,
                 const_types: &const_types,
                 structs: &structs,
+                interfaces: &interfaces,
                 funcs: &funcs,
                 func_decls: &func_decls,
                 scopes: vec![HashMap::new()],
@@ -678,6 +704,13 @@ fn builtin_gate_signatures() -> HashMap<String, FuncSig> {
         ("starts_with", Ty::Bool),
         ("ends_with", Ty::Bool),
         ("split", Ty::Slice(Box::new(Ty::StringTy))),
+        ("str_to_lower", Ty::StringTy),
+        ("str_to_upper", Ty::StringTy),
+        ("str_index_of", Ty::Int),
+        ("crypto_sha256", Ty::StringTy),
+        ("crypto_hmac_sha256", Ty::StringTy),
+        ("crypto_base64_encode", Ty::StringTy),
+        ("crypto_base64_decode", Ty::StringTy),
     ] {
         add(name, Vec::new(), PurityMod::QFree, ret);
     }
@@ -702,6 +735,36 @@ fn builtin_gate_signatures() -> HashMap<String, FuncSig> {
         ("qpool_recycled_count", Ty::Int),
         ("qpool_peak_qubits", Ty::Int),
         ("exit", Ty::Void),
+        // Hybrid TCP / TLS / HTTP networking intrinsics (forbidden in `unitary`/`qfree`)
+        ("net_dial", Ty::Int),
+        ("net_dial_tls", Ty::Int),
+        ("net_listen", Ty::Int),
+        ("net_listen_tls", Ty::Int),
+        ("net_local_addr", Ty::StringTy),
+        ("net_accept", Ty::Int),
+        ("net_read", Ty::StringTy),
+        ("net_read_all", Ty::StringTy),
+        ("net_write", Ty::Int),
+        ("net_close", Ty::Bool),
+        ("net_last_error", Ty::StringTy),
+        ("http_request_raw", Ty::Slice(Box::new(Ty::StringTy))),
+        // Concurrency & error handling intrinsics (`hybrid` only)
+        ("close", Ty::Void),
+        ("panic", Ty::Void),
+        ("recover", Ty::StringTy),
+        // System OS, Time & Random intrinsics (`hybrid` only)
+        ("os_getenv", Ty::StringTy),
+        ("os_setenv", Ty::Bool),
+        ("os_cwd", Ty::StringTy),
+        ("os_mkdir_all", Ty::Bool),
+        ("os_remove", Ty::Bool),
+        ("os_file_exists", Ty::Bool),
+        ("os_read_dir", Ty::Slice(Box::new(Ty::StringTy))),
+        ("os_exec", Ty::Slice(Box::new(Ty::StringTy))),
+        ("time_now_ms", Ty::Int),
+        ("time_now_ns", Ty::Int),
+        ("time_sleep_ms", Ty::Void),
+        ("crypto_random_hex", Ty::StringTy),
     ] {
         add(name, Vec::new(), PurityMod::Hybrid, ret);
     }
@@ -745,6 +808,7 @@ pub fn resolve_type(
             Box::new(resolve_type(k, consts, diags, span)),
             Box::new(resolve_type(v, consts, diags, span)),
         ),
+        TypeExpr::Chan(inner) => Ty::Chan(Box::new(resolve_type(inner, consts, diags, span))),
         TypeExpr::Tuple(ts) => Ty::Tuple(
             ts.iter()
                 .map(|t| resolve_type(t, consts, diags, span))
@@ -794,12 +858,15 @@ fn is_diagonal_gate(name: &str) -> bool {
     matches!(name, "Z" | "S" | "Sdg" | "T" | "Tdg" | "Rz" | "Phase" | "P" | "CP" | "CRz")
 }
 
+type InterfaceMethodSig = (String, Vec<Ty>, Ty);
+
 struct FuncChecker<'a> {
     func: &'a FuncDecl,
     ret_ty: Ty,
     consts: &'a HashMap<String, usize>,
     const_types: &'a HashMap<String, Ty>,
     structs: &'a HashMap<String, Vec<(String, Ty)>>,
+    interfaces: &'a HashMap<String, Vec<InterfaceMethodSig>>,
     funcs: &'a HashMap<String, FuncSig>,
     func_decls: &'a HashMap<String, &'a FuncDecl>,
     scopes: Vec<HashMap<String, VarInfo>>,
@@ -832,14 +899,63 @@ impl<'a> FuncChecker<'a> {
         }
     }
 
+    fn check_assignable(&mut self, expected: &Ty, actual: &Ty, span: Span, err_code: &str, msg: String) {
+        if types_compatible(expected, actual) {
+            return;
+        }
+        if let (Ty::Struct(iname), Ty::Struct(sname)) = (expected, actual) {
+            if let Some(req_methods) = self.interfaces.get(iname) {
+                for (mname, mparams, mret) in req_methods {
+                    let mangled = format!("{}__{}", sname, mname);
+                    let Some(sig) = self.funcs.get(&mangled) else {
+                        self.diags.push(Diagnostic::error(
+                            "E0315",
+                            format!(
+                                "InterfaceNotSatisfied: struct `{}` does not implement interface `{}` (missing method `{}`)",
+                                sname, iname, mname
+                            ),
+                            span,
+                        ));
+                        return;
+                    };
+                    // Receiver is param 0; remaining params must match interface signature
+                    let impl_params = if sig.params.is_empty() {
+                        &[][..]
+                    } else {
+                        &sig.params[1..]
+                    };
+                    if impl_params.len() != mparams.len()
+                        || !impl_params
+                            .iter()
+                            .zip(mparams.iter())
+                            .all(|((_, a), b)| types_compatible(b, a))
+                        || !types_compatible(mret, &sig.ret_ty)
+                    {
+                        self.diags.push(Diagnostic::error(
+                            "E0315",
+                            format!(
+                                "InterfaceNotSatisfied: method `{}.{}` signature does not match interface `{}`",
+                                sname, mname, iname
+                            ),
+                            span,
+                        ));
+                        return;
+                    }
+                }
+                return;
+            }
+        }
+        self.diags.push(Diagnostic::error(err_code, msg, span));
+    }
+
     fn check(&mut self) {
         for p in &self.func.params {
             let ty = resolve_type(&p.ty, self.consts, self.diags, p.span);
             if let Ty::Struct(ref sname) = ty {
-                if !self.structs.contains_key(sname) {
+                if !self.structs.contains_key(sname) && !self.interfaces.contains_key(sname) {
                     self.diags.push(Diagnostic::error(
                         "E0307",
-                        format!("unknown struct type `{}` in parameter `{}`", sname, p.name),
+                        format!("unknown type `{}` in parameter `{}`", sname, p.name),
                         p.span,
                     ));
                 }
@@ -1248,6 +1364,155 @@ impl<'a> FuncChecker<'a> {
             }
             Stmt::DeferAdj { call, target, span } => {
                 self.check_defer_adj(call, target.as_deref(), *span, enclosing_ctrls);
+                false
+            }
+            Stmt::Go { call, span } => {
+                if self.func.purity != PurityMod::Hybrid {
+                    let code = if self.func.purity == PurityMod::QFree {
+                        "E0301"
+                    } else {
+                        "E0303"
+                    };
+                    self.diags.push(Diagnostic::error(
+                        code,
+                        format!(
+                            "cannot spawn goroutine `go` inside `{}` function `{}`",
+                            self.func.purity, self.func.name
+                        ),
+                        *span,
+                    ));
+                }
+                // Quantum Thread Escape invariant (E0405): forbid passing linear quantum values into `go`
+                if let Expr::Call { args, .. } | Expr::MethodCall { args, .. } = call {
+                    for arg in args {
+                        let aty = self.check_expr(arg, &[]);
+                        if aty.is_quantum_with(self.structs) {
+                            self.diags.push(Diagnostic::error(
+                                "E0405",
+                                format!(
+                                    "QuantumThreadEscape: cannot pass linear quantum value of type `{}` to `go` goroutine",
+                                    aty
+                                ),
+                                arg.span(),
+                            ));
+                        }
+                    }
+                }
+                self.check_expr(call, enclosing_ctrls);
+                false
+            }
+            Stmt::ChanSend { chan, value, span } => {
+                if self.func.purity != PurityMod::Hybrid {
+                    let code = if self.func.purity == PurityMod::QFree {
+                        "E0301"
+                    } else {
+                        "E0303"
+                    };
+                    self.diags.push(Diagnostic::error(
+                        code,
+                        format!(
+                            "cannot send on channel inside `{}` function `{}`",
+                            self.func.purity, self.func.name
+                        ),
+                        *span,
+                    ));
+                }
+                let cty = self.check_expr(chan, enclosing_ctrls);
+                let vty = self.check_expr(value, enclosing_ctrls);
+                if vty.is_quantum_with(self.structs) {
+                    self.diags.push(Diagnostic::error(
+                        "E0405",
+                        format!(
+                            "QuantumThreadEscape: cannot send linear quantum type `{}` across a channel",
+                            vty
+                        ),
+                        value.span(),
+                    ));
+                }
+                match cty {
+                    Ty::Chan(elem) => {
+                        self.check_assignable(
+                            &elem,
+                            &vty,
+                            value.span(),
+                            "E0310",
+                            format!(
+                                "channel send type mismatch: cannot send `{}` on `chan {}`",
+                                vty, elem
+                            ),
+                        );
+                    }
+                    Ty::Error => {}
+                    other => {
+                        self.diags.push(Diagnostic::error(
+                            "E0310",
+                            format!("cannot send to non-channel type `{}`", other),
+                            chan.span(),
+                        ));
+                    }
+                }
+                false
+            }
+            Stmt::Select {
+                cases,
+                default_block,
+                span,
+            } => {
+                if self.func.purity != PurityMod::Hybrid {
+                    let code = if self.func.purity == PurityMod::QFree {
+                        "E0301"
+                    } else {
+                        "E0303"
+                    };
+                    self.diags.push(Diagnostic::error(
+                        code,
+                        format!(
+                            "cannot use `select` inside `{}` function `{}`",
+                            self.func.purity, self.func.name
+                        ),
+                        *span,
+                    ));
+                }
+                for c in cases {
+                    self.scopes.push(HashMap::new());
+                    match &c.kind {
+                        qgo_syntax::SelectCaseKind::Recv { var, chan } => {
+                            let cty = self.check_expr(chan, enclosing_ctrls);
+                            let elem_ty = match cty {
+                                Ty::Chan(e) => *e,
+                                _ => Ty::Error,
+                            };
+                            if let Some(vn) = var {
+                                if vn != "_" {
+                                    self.declare_var(VarInfo {
+                                        name: vn.clone(),
+                                        ty: elem_ty,
+                                        is_param: false,
+                                        is_local_qalloc: false,
+                                        state: QubitState::Unallocated,
+                                        has_defer_uncompute: false,
+                                        decl_span: c.span,
+                                    });
+                                }
+                            }
+                        }
+                        qgo_syntax::SelectCaseKind::Send { chan, value } => {
+                            let _ = self.check_expr(chan, enclosing_ctrls);
+                            let _ = self.check_expr(value, enclosing_ctrls);
+                        }
+                    }
+                    for s in &c.body {
+                        self.check_stmt(s, enclosing_ctrls);
+                    }
+                    self.scopes.pop();
+                }
+                if let Some(def) = default_block {
+                    self.scopes.push(HashMap::new());
+                    for s in def {
+                        self.check_stmt(s, enclosing_ctrls);
+                    }
+                    self.scopes.pop();
+                }
                 false
             }
             Stmt::QuantumMod { kind, body, span } => {
@@ -2428,6 +2693,59 @@ impl<'a> FuncChecker<'a> {
                     }
                 }
             }
+            Expr::ChanRecv { chan, span } => {
+                if self.func.purity != PurityMod::Hybrid {
+                    let code = if self.func.purity == PurityMod::QFree {
+                        "E0301"
+                    } else {
+                        "E0303"
+                    };
+                    self.diags.push(Diagnostic::error(
+                        code,
+                        format!(
+                            "cannot receive from channel inside `{}` function `{}`",
+                            self.func.purity, self.func.name
+                        ),
+                        *span,
+                    ));
+                }
+                match self.check_expr(chan, enclosing_ctrls) {
+                    Ty::Chan(inner) => *inner,
+                    Ty::Error => Ty::Error,
+                    other => {
+                        self.diags.push(Diagnostic::error(
+                            "E0310",
+                            format!("cannot receive from non-channel type `{}`", other),
+                            *span,
+                        ));
+                        Ty::Error
+                    }
+                }
+            }
+            Expr::MakeChan { elem_ty, cap, span } => {
+                let inner = resolve_type(elem_ty, self.consts, self.diags, *span);
+                if inner.is_quantum_with(self.structs) {
+                    self.diags.push(Diagnostic::error(
+                        "E0405",
+                        format!(
+                            "QuantumThreadEscape: cannot create channel `chan {}` with linear quantum element type",
+                            inner
+                        ),
+                        *span,
+                    ));
+                }
+                if let Some(c) = cap {
+                    let cty = self.check_expr(c, enclosing_ctrls);
+                    if !matches!(cty, Ty::Error) && !cty.is_integer() {
+                        self.diags.push(Diagnostic::error(
+                            "E0310",
+                            format!("channel capacity must be integer, found `{}`", cty),
+                            c.span(),
+                        ));
+                    }
+                }
+                Ty::Chan(Box::new(inner))
+            }
         }
     }
 
@@ -2597,16 +2915,16 @@ impl<'a> FuncChecker<'a> {
             return;
         }
         for ((pname, pty), (arg, aty)) in sig.params.iter().zip(args.iter().zip(arg_tys.iter())) {
-            if !types_compatible(pty, aty) {
-                self.diags.push(Diagnostic::error(
-                    "E0310",
-                    format!(
-                        "argument `{}` to function `{}` expects `{}`, found `{}`",
-                        pname, sig.name, pty, aty
-                    ),
-                    arg.span(),
-                ));
-            }
+            self.check_assignable(
+                pty,
+                aty,
+                arg.span(),
+                "E0310",
+                format!(
+                    "argument `{}` to function `{}` expects `{}`, found `{}`",
+                    pname, sig.name, pty, aty
+                ),
+            );
         }
     }
 
@@ -2777,7 +3095,28 @@ fn stmt_refs_ident(stmt: &Stmt, var: &str) -> bool {
         }
         Stmt::Break(_) | Stmt::Continue(_) => false,
         Stmt::Block(b) => b.stmts.iter().any(|s| stmt_refs_ident(s, var)),
-        Stmt::Expr { expr, .. } => expr_refs_ident(expr, var),
+        Stmt::Expr { expr, .. } | Stmt::Go { call: expr, .. } => expr_refs_ident(expr, var),
+        Stmt::ChanSend { chan, value, .. } => {
+            expr_refs_ident(chan, var) || expr_refs_ident(value, var)
+        }
+        Stmt::Select {
+            cases,
+            default_block,
+            ..
+        } => {
+            cases.iter().any(|c| {
+                let k = match &c.kind {
+                    qgo_syntax::SelectCaseKind::Recv { chan, .. } => expr_refs_ident(chan, var),
+                    qgo_syntax::SelectCaseKind::Send { chan, value } => {
+                        expr_refs_ident(chan, var) || expr_refs_ident(value, var)
+                    }
+                };
+                k || c.body.iter().any(|s| stmt_refs_ident(s, var))
+            }) || default_block
+                .as_ref()
+                .map(|d| d.iter().any(|s| stmt_refs_ident(s, var)))
+                .unwrap_or(false)
+        }
     }
 }
 

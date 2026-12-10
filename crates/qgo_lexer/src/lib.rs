@@ -38,6 +38,9 @@ pub enum TokenKind {
     Break,
     Continue,
     Defer,
+    Go,
+    Chan,
+    Select,
     Adj,
     Ctrl,
     Unitary,
@@ -75,6 +78,7 @@ pub enum TokenKind {
     // Operators & punctuation
     ColonEq,    // :=
     Arrow,      // ->
+    LArrow,     // <-
     Ellipsis,   // ...
     PlusEq,     // +=
     MinusEq,    // -=
@@ -585,6 +589,9 @@ pub fn lex_with_trivia(file: FileId, src: &str) -> (Vec<Token>, Vec<Trivia>, Vec
                     "break" => TokenKind::Break,
                     "continue" => TokenKind::Continue,
                     "defer" => TokenKind::Defer,
+                    "go" => TokenKind::Go,
+                    "chan" => TokenKind::Chan,
+                    "select" => TokenKind::Select,
                     "adj" => TokenKind::Adj,
                     "ctrl" => TokenKind::Ctrl,
                     "unitary" => TokenKind::Unitary,
@@ -633,6 +640,7 @@ pub fn lex_with_trivia(file: FileId, src: &str) -> (Vec<Token>, Vec<Trivia>, Vec
                     _ => match two {
                         Some((b':', b'=')) => (Some(TokenKind::ColonEq), 2),
                         Some((b'-', b'>')) => (Some(TokenKind::Arrow), 2),
+                        Some((b'<', b'-')) => (Some(TokenKind::LArrow), 2),
                         Some((b'+', b'=')) => (Some(TokenKind::PlusEq), 2),
                         Some((b'-', b'=')) => (Some(TokenKind::MinusEq), 2),
                         Some((b'*', b'=')) => (Some(TokenKind::StarEq), 2),

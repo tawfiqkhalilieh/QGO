@@ -1,0 +1,52 @@
+package os
+
+// CmdResult holds the result of executing an external OS command.
+type CmdResult struct {
+    ExitCode int
+    Stdout   string
+    Stderr   string
+}
+
+func Getenv(key string) string {
+    return os_getenv(key)
+}
+
+func Setenv(key string, val string) bool {
+    return os_setenv(key, val)
+}
+
+func Getwd() string {
+    return os_cwd()
+}
+
+func MkdirAll(path string) bool {
+    return os_mkdir_all(path)
+}
+
+func Remove(path string) bool {
+    return os_remove(path)
+}
+
+func Exists(path string) bool {
+    return os_file_exists(path)
+}
+
+func ReadDir(path string) []string {
+    return os_read_dir(path)
+}
+
+func ReadFile(path string) string {
+    return read_file(path)
+}
+
+func WriteFile(path string, content string) bool {
+    return write_file(path, content)
+}
+
+func Exec(cmd string, argv []string) CmdResult {
+    res := os_exec(cmd, argv)
+    if len(res) < 3 {
+        return CmdResult{ExitCode: -1, Stdout: "", Stderr: "exec failed"}
+    }
+    return CmdResult{ExitCode: str_to_int(res[0]), Stdout: res[1], Stderr: res[2]}
+}

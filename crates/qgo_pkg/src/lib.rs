@@ -8,7 +8,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use qgo_span::{Diagnostic, SourceMap, Span};
 use qgo_syntax::{
-    parse_source, Block, Expr, FuncDecl, SourceFile, Stmt, TopLevelDecl,
+    parse_source, Block, Expr, FuncDecl, SourceFile, Stmt, TopLevelDecl, TypeExpr,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -159,6 +159,78 @@ impl BuildFingerprint {
 impl Default for BuildFingerprint {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// Persistent on-disk incremental build cache stored in `.qgo_cache/<fingerprint>.<tag>`.
+pub struct BuildCache {
+    pub dir: PathBuf,
+}
+
+impl BuildCache {
+    pub fn new(base_dir: &Path) -> Self {
+        Self {
+            dir: base_dir.join(".qgo_cache"),
+        }
+    }
+
+    pub fn get(&self, fingerprint: u64, target_tag: &str) -> Option<String> {
+        let p = self.dir.join(format!("{:016x}.{}", fingerprint, target_tag));
+        fs::read_to_string(p).ok()
+    }
+
+    pub fn put(&self, fingerprint: u64, target_tag: &str, artifact: &str) {
+        let _ = fs::create_dir_all(&self.dir);
+        let p = self.dir.join(format!("{:016x}.{}", fingerprint, target_tag));
+        let _ = fs::write(p, artifact);
+    }
+}
+
+/// Resolves all `.qg` entry files for project-mode CLI invocations (`qgo test`, `qgo build`, `qgo check ./...`).
+pub fn discover_project_files(arg: Option<&str>) -> Result<Vec<PathBuf>, String> {
+    match arg {
+        Some("./...") | Some(".") | None => {
+            let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
+            let main_qg = cwd.join("main.qg");
+            if arg == Some("./...") {
+                let mut files = Vec::new();
+                collect_qg_recursive(&cwd, &mut files);
+                files.sort();
+                if files.is_empty() {
+                    return Err("no .qg files found under current directory".to_string());
+                }
+                Ok(files)
+            } else if main_qg.is_file() {
+                Ok(vec![main_qg])
+            } else {
+                let mut files: Vec<PathBuf> = fs::read_dir(&cwd)
+                    .map_err(|e| e.to_string())?
+                    .filter_map(|e| e.ok().map(|e| e.path()))
+                    .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("qg"))
+                    .collect();
+                files.sort();
+                if files.is_empty() {
+                    return Err("no `main.qg` or `.qg` files found in current directory".to_string());
+                }
+                Ok(files)
+            }
+        }
+        Some(path) => Ok(vec![PathBuf::from(path)]),
+    }
+}
+
+fn collect_qg_recursive(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(rd) = fs::read_dir(dir) else { return };
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+            if !name.starts_with('.') && name != "target" {
+                collect_qg_recursive(&p, out);
+            }
+        } else if p.extension().and_then(|s| s.to_str()) == Some("qg") {
+            out.push(p);
+        }
     }
 }
 
@@ -535,6 +607,60 @@ fn is_exported_go_ident(name: &str) -> bool {
         .unwrap_or(false)
 }
 
+fn rewrite_type(
+    ty: &mut TypeExpr,
+    span: Span,
+    pkg_map: &HashMap<String, ImportedPkgInfo>,
+    diags: &mut Vec<Diagnostic>,
+) {
+    match ty {
+        TypeExpr::Named(name) => {
+            if let Some((pkg_name, sym)) = name.split_once('.') {
+                if let Some(info) = pkg_map.get(pkg_name) {
+                    if !is_exported_go_ident(sym) {
+                        diags.push(Diagnostic::error(
+                            "E0503",
+                            format!(
+                                "cannot refer to unexported type `{}.{}` (exported names must start with an uppercase letter)",
+                                pkg_name, sym
+                            ),
+                            span,
+                        ));
+                    } else if !info.symbols.contains(sym) {
+                        diags.push(Diagnostic::error(
+                            "E0503",
+                            format!("type `{}` not found in package `{}`", sym, pkg_name),
+                            span,
+                        ));
+                    }
+                    *name = sym.to_string();
+                }
+            }
+        }
+        TypeExpr::Array(_, inner) | TypeExpr::Slice(inner) | TypeExpr::Chan(inner) => {
+            rewrite_type(inner, span, pkg_map, diags);
+        }
+        TypeExpr::Map(k, v) => {
+            rewrite_type(k, span, pkg_map, diags);
+            rewrite_type(v, span, pkg_map, diags);
+        }
+        TypeExpr::Tuple(ts) => {
+            for t in ts {
+                rewrite_type(t, span, pkg_map, diags);
+            }
+        }
+        TypeExpr::Func { params, ret_ty, .. } => {
+            for p in params {
+                rewrite_type(p, span, pkg_map, diags);
+            }
+            if let Some(r) = ret_ty {
+                rewrite_type(r, span, pkg_map, diags);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn rewrite_qualified_items(
     items: &mut [TopLevelDecl],
     pkg_map: &HashMap<String, ImportedPkgInfo>,
@@ -543,8 +669,30 @@ fn rewrite_qualified_items(
     for item in items {
         match item {
             TopLevelDecl::Func(f) => rewrite_func(f, pkg_map, diags),
-            TopLevelDecl::Const(c) => rewrite_expr(&mut c.value, pkg_map, diags),
-            _ => {}
+            TopLevelDecl::Const(c) => {
+                if let Some(ty) = &mut c.ty {
+                    rewrite_type(ty, c.span, pkg_map, diags);
+                }
+                rewrite_expr(&mut c.value, pkg_map, diags);
+            }
+            TopLevelDecl::Struct(s) => {
+                for field in &mut s.fields {
+                    rewrite_type(&mut field.ty, field.span, pkg_map, diags);
+                }
+            }
+            TopLevelDecl::TypeAlias(t) => {
+                rewrite_type(&mut t.target, t.span, pkg_map, diags);
+            }
+            TopLevelDecl::Interface(i) => {
+                for m in &mut i.methods {
+                    for p in &mut m.params {
+                        rewrite_type(p, m.span, pkg_map, diags);
+                    }
+                    if let Some(r) = &mut m.ret_ty {
+                        rewrite_type(r, m.span, pkg_map, diags);
+                    }
+                }
+            }
         }
     }
 }
@@ -554,6 +702,15 @@ fn rewrite_func(
     pkg_map: &HashMap<String, ImportedPkgInfo>,
     diags: &mut Vec<Diagnostic>,
 ) {
+    if let Some(recv) = &mut f.receiver {
+        rewrite_type(&mut recv.ty, recv.span, pkg_map, diags);
+    }
+    for p in &mut f.params {
+        rewrite_type(&mut p.ty, p.span, pkg_map, diags);
+    }
+    if let Some(r) = &mut f.ret_ty {
+        rewrite_type(r, f.span, pkg_map, diags);
+    }
     rewrite_block(&mut f.body, pkg_map, diags);
 }
 
@@ -573,7 +730,12 @@ fn rewrite_stmt(
     diags: &mut Vec<Diagnostic>,
 ) {
     match stmt {
-        Stmt::Decl { init, .. } => rewrite_expr(init, pkg_map, diags),
+        Stmt::Decl { ty, init, span, .. } => {
+            if let Some(t) = ty {
+                rewrite_type(t, *span, pkg_map, diags);
+            }
+            rewrite_expr(init, pkg_map, diags);
+        }
         Stmt::MultiDecl { init, .. } => rewrite_expr(init, pkg_map, diags),
         Stmt::Assign { target, value, .. } => {
             rewrite_expr(target, pkg_map, diags);
@@ -586,8 +748,37 @@ fn rewrite_stmt(
             rewrite_expr(value, pkg_map, diags);
         }
         Stmt::Expr { expr, .. } => rewrite_expr(expr, pkg_map, diags),
-        Stmt::DeferAdj { call, .. } | Stmt::DeferCall { call, .. } => {
+        Stmt::DeferAdj { call, .. } | Stmt::DeferCall { call, .. } | Stmt::Go { call, .. } => {
             rewrite_expr(call, pkg_map, diags);
+        }
+        Stmt::ChanSend { chan, value, .. } => {
+            rewrite_expr(chan, pkg_map, diags);
+            rewrite_expr(value, pkg_map, diags);
+        }
+        Stmt::Select {
+            cases,
+            default_block,
+            ..
+        } => {
+            for c in cases {
+                match &mut c.kind {
+                    qgo_syntax::SelectCaseKind::Recv { chan, .. } => {
+                        rewrite_expr(chan, pkg_map, diags);
+                    }
+                    qgo_syntax::SelectCaseKind::Send { chan, value } => {
+                        rewrite_expr(chan, pkg_map, diags);
+                        rewrite_expr(value, pkg_map, diags);
+                    }
+                }
+                for s in &mut c.body {
+                    rewrite_stmt(s, pkg_map, diags);
+                }
+            }
+            if let Some(def) = default_block {
+                for s in def {
+                    rewrite_stmt(s, pkg_map, diags);
+                }
+            }
         }
         Stmt::QuantumMod { kind, body, .. } => {
             if let qgo_syntax::ModKind::Ctrl(ctrls) = kind {
@@ -712,23 +903,67 @@ fn rewrite_expr(
             }
         }
         Expr::FieldAccess { base, .. } => rewrite_expr(base, pkg_map, diags),
-        Expr::StructLit { fields, .. } => {
+        Expr::ChanRecv { chan, .. } => rewrite_expr(chan, pkg_map, diags),
+        Expr::MakeChan { elem_ty, cap, span } => {
+            rewrite_type(elem_ty, *span, pkg_map, diags);
+            if let Some(c) = cap {
+                rewrite_expr(c, pkg_map, diags);
+            }
+        }
+        Expr::StructLit { name, fields, span } => {
             for (_, v) in fields {
                 rewrite_expr(v, pkg_map, diags);
             }
+            if let Some((pkg_name, sym)) = name.split_once('.') {
+                if let Some(info) = pkg_map.get(pkg_name) {
+                    if !is_exported_go_ident(sym) {
+                        diags.push(Diagnostic::error(
+                            "E0503",
+                            format!(
+                                "cannot refer to unexported struct `{}.{}` (exported names must start with an uppercase letter)",
+                                pkg_name, sym
+                            ),
+                            *span,
+                        ));
+                    } else if !info.symbols.contains(sym) {
+                        diags.push(Diagnostic::error(
+                            "E0503",
+                            format!("struct `{}` not found in package `{}`", sym, pkg_name),
+                            *span,
+                        ));
+                    }
+                    *name = sym.to_string();
+                }
+            }
         }
-        Expr::SliceLit { elems, .. } | Expr::TupleLit { elems, .. } => {
+        Expr::SliceLit { elem_ty, elems, span } => {
+            rewrite_type(elem_ty, *span, pkg_map, diags);
             for e in elems {
                 rewrite_expr(e, pkg_map, diags);
             }
         }
-        Expr::MapLit { entries, .. } => {
+        Expr::TupleLit { elems, .. } => {
+            for e in elems {
+                rewrite_expr(e, pkg_map, diags);
+            }
+        }
+        Expr::MapLit { key_ty, val_ty, entries, span } => {
+            rewrite_type(key_ty, *span, pkg_map, diags);
+            rewrite_type(val_ty, *span, pkg_map, diags);
             for (k, v) in entries {
                 rewrite_expr(k, pkg_map, diags);
                 rewrite_expr(v, pkg_map, diags);
             }
         }
-        Expr::FuncLit { body, .. } => rewrite_block(body, pkg_map, diags),
+        Expr::FuncLit { params, ret_ty, body, span, .. } => {
+            for p in params {
+                rewrite_type(&mut p.ty, p.span, pkg_map, diags);
+            }
+            if let Some(r) = ret_ty {
+                rewrite_type(r, *span, pkg_map, diags);
+            }
+            rewrite_block(body, pkg_map, diags);
+        }
         _ => {}
     }
 

@@ -158,7 +158,7 @@ fn substitute_aliases_in_type(ty: &mut TypeExpr, aliases: &HashMap<String, TypeE
                 substitute_aliases_in_type(ty, aliases);
             }
         }
-        TypeExpr::Array(_, inner) | TypeExpr::Slice(inner) => {
+        TypeExpr::Array(_, inner) | TypeExpr::Slice(inner) | TypeExpr::Chan(inner) => {
             substitute_aliases_in_type(inner, aliases);
         }
         TypeExpr::Map(k, v) => {
@@ -244,8 +244,37 @@ fn rewrite_methods_in_stmt(
             }
             rewrite_methods_in_expr(value, method_table, var_types);
         }
-        Stmt::DeferAdj { call, .. } | Stmt::DeferCall { call, .. } => {
+        Stmt::DeferAdj { call, .. } | Stmt::DeferCall { call, .. } | Stmt::Go { call, .. } => {
             rewrite_methods_in_expr(call, method_table, var_types);
+        }
+        Stmt::ChanSend { chan, value, .. } => {
+            rewrite_methods_in_expr(chan, method_table, var_types);
+            rewrite_methods_in_expr(value, method_table, var_types);
+        }
+        Stmt::Select {
+            cases,
+            default_block,
+            ..
+        } => {
+            for c in cases {
+                match &mut c.kind {
+                    qgo_syntax::SelectCaseKind::Recv { chan, .. } => {
+                        rewrite_methods_in_expr(chan, method_table, var_types);
+                    }
+                    qgo_syntax::SelectCaseKind::Send { chan, value } => {
+                        rewrite_methods_in_expr(chan, method_table, var_types);
+                        rewrite_methods_in_expr(value, method_table, var_types);
+                    }
+                }
+                for s in &mut c.body {
+                    rewrite_methods_in_stmt(s, method_table, var_types);
+                }
+            }
+            if let Some(def) = default_block {
+                for s in def {
+                    rewrite_methods_in_stmt(s, method_table, var_types);
+                }
+            }
         }
         Stmt::QuantumMod { body, .. } => rewrite_methods_in_stmt(body, method_table, var_types),
         Stmt::If {
@@ -373,8 +402,12 @@ fn rewrite_methods_in_expr(
         Expr::Unary { expr: inner, .. }
         | Expr::QuantumMod { expr: inner, .. }
         | Expr::FieldAccess { base: inner, .. }
-        | Expr::Measure { arg: inner, .. } => {
+        | Expr::Measure { arg: inner, .. }
+        | Expr::ChanRecv { chan: inner, .. } => {
             rewrite_methods_in_expr(inner, method_table, var_types);
+        }
+        Expr::MakeChan { cap: Some(c), .. } => {
+            rewrite_methods_in_expr(c, method_table, var_types);
         }
         Expr::Index { base, index, .. } => {
             rewrite_methods_in_expr(base, method_table, var_types);
@@ -588,9 +621,52 @@ fn rewrite_generic_calls_in_stmt(
         Stmt::Block(b) => rewrite_generic_calls_in_block(
             b, templates, known_funcs, consts, var_widths, generated, generated_names,
         ),
-        Stmt::Expr { expr, .. } => rewrite_generic_calls_in_expr(
+        Stmt::Expr { expr, .. } | Stmt::Go { call: expr, .. } => rewrite_generic_calls_in_expr(
             expr, templates, known_funcs, consts, var_widths, generated, generated_names,
         ),
+        Stmt::ChanSend { chan, value, .. } => {
+            rewrite_generic_calls_in_expr(
+                chan, templates, known_funcs, consts, var_widths, generated, generated_names,
+            );
+            rewrite_generic_calls_in_expr(
+                value, templates, known_funcs, consts, var_widths, generated, generated_names,
+            );
+        }
+        Stmt::Select {
+            cases,
+            default_block,
+            ..
+        } => {
+            for c in cases {
+                match &mut c.kind {
+                    qgo_syntax::SelectCaseKind::Recv { chan, .. } => {
+                        rewrite_generic_calls_in_expr(
+                            chan, templates, known_funcs, consts, var_widths, generated, generated_names,
+                        );
+                    }
+                    qgo_syntax::SelectCaseKind::Send { chan, value } => {
+                        rewrite_generic_calls_in_expr(
+                            chan, templates, known_funcs, consts, var_widths, generated, generated_names,
+                        );
+                        rewrite_generic_calls_in_expr(
+                            value, templates, known_funcs, consts, var_widths, generated, generated_names,
+                        );
+                    }
+                }
+                for s in &mut c.body {
+                    rewrite_generic_calls_in_stmt(
+                        s, templates, known_funcs, consts, var_widths, generated, generated_names,
+                    );
+                }
+            }
+            if let Some(def) = default_block {
+                for s in def {
+                    rewrite_generic_calls_in_stmt(
+                        s, templates, known_funcs, consts, var_widths, generated, generated_names,
+                    );
+                }
+            }
+        }
         Stmt::Break(_) | Stmt::Continue(_) => {}
     }
 }
@@ -1066,6 +1142,52 @@ fn subst_stmt(
         Stmt::Block(b) => Stmt::Block(subst_block(b, const_subst, type_subst, func_subst)),
         Stmt::Expr { expr, span } => Stmt::Expr {
             expr: subst_expr(expr, const_subst, type_subst, func_subst),
+            span: *span,
+        },
+        Stmt::Go { call, span } => Stmt::Go {
+            call: subst_expr(call, const_subst, type_subst, func_subst),
+            span: *span,
+        },
+        Stmt::ChanSend { chan, value, span } => Stmt::ChanSend {
+            chan: subst_expr(chan, const_subst, type_subst, func_subst),
+            value: subst_expr(value, const_subst, type_subst, func_subst),
+            span: *span,
+        },
+        Stmt::Select {
+            cases,
+            default_block,
+            span,
+        } => Stmt::Select {
+            cases: cases
+                .iter()
+                .map(|c| qgo_syntax::SelectCase {
+                    kind: match &c.kind {
+                        qgo_syntax::SelectCaseKind::Recv { var, chan } => {
+                            qgo_syntax::SelectCaseKind::Recv {
+                                var: var.clone(),
+                                chan: subst_expr(chan, const_subst, type_subst, func_subst),
+                            }
+                        }
+                        qgo_syntax::SelectCaseKind::Send { chan, value } => {
+                            qgo_syntax::SelectCaseKind::Send {
+                                chan: subst_expr(chan, const_subst, type_subst, func_subst),
+                                value: subst_expr(value, const_subst, type_subst, func_subst),
+                            }
+                        }
+                    },
+                    body: c
+                        .body
+                        .iter()
+                        .map(|s| subst_stmt(s, const_subst, type_subst, func_subst))
+                        .collect(),
+                    span: c.span,
+                })
+                .collect(),
+            default_block: default_block.as_ref().map(|d| {
+                d.iter()
+                    .map(|s| subst_stmt(s, const_subst, type_subst, func_subst))
+                    .collect()
+            }),
             span: *span,
         },
     }

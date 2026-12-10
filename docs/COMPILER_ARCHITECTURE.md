@@ -1,6 +1,6 @@
 # QGo Compiler & Runtime Architecture
 
-The QGo compiler is architected as a modular 11-crate Rust workspace ([`Cargo.toml`](../Cargo.toml)) paired with a self-hosting compiler written in QGo itself ([`selfhost/qgo_compiler.qg`](../selfhost/qgo_compiler.qg)).
+The QGo compiler is architected as a modular **13-crate zero-external-dependency** Rust workspace ([`Cargo.toml`](../Cargo.toml)) paired with a self-hosting compiler written in QGo itself ([`selfhost/qgo_compiler.qg`](../selfhost/qgo_compiler.qg)).
 
 ---
 
@@ -8,14 +8,16 @@ The QGo compiler is architected as a modular 11-crate Rust workspace ([`Cargo.to
 
 ```mermaid
 flowchart TD
-    SRC["Source File (.qg)"] --> LEX["Stage 0: qgo_lexer\nLogos Tokenizer + Go ASI Filter"]
-    LEX --> SYN["Stage 1: qgo_syntax\nRowan CST + Chumsky Recursive-Descent Parser + qgo fmt"]
-    SYN --> HIR["Stage 2: qgo_hir\nName Resolution + Purity & Quantum Linearity Checker (E0200-E0403)"]
-    HIR --> MIR["Stage 3: qgo_mir\nQuantum SSA Wire Graph + Pass 3.1 Conjugate + Pass 3.2 Ctrl-Skip + Pass 3.3 Adjoint"]
-    MIR --> OPT["Stage 4: qgo_opt\nPeephole Gate Cancellation + Multi-Controlled Decomposition + Resource Estimator"]
-    OPT --> QASM["Stage 5A: qgo_codegen_qasm\nOpenQASM 3.0 Emitter"]
-    OPT --> QIR["Stage 5B: qgo_codegen_qir\nLLVM QIR 1.0 + Quantinuum HUGR v1 JSON + Native Rust AOT"]
-    OPT --> SIM["Stage 6: qgo_sim\nStatevectorSim + Gottesman-Knill StabilizerSim + QGoVM + GIF89a Memory Tracer"]
+    SRC["Source File (.qg) + qgo.toml"] --> LEX["Stage 0: qgo_lexer\nZero-Dep Tokenizer + Trivia + Go ASI Filter"]
+    LEX --> SYN["Stage 1: qgo_syntax\nRecursive-Descent & Pratt Parser + Idempotent qgo fmt"]
+    SYN --> PKG["Stage 1.5: qgo_pkg\nManifests, Multi-File Imports, Cycle (E0501) & Visibility (E0503)"]
+    PKG --> HIR["Stage 2: qgo_hir\nMonomorphization, Interfaces (E0315), Purity & Quantum Linearity (E0400-E0405)"]
+    HIR --> MIR["Stage 3: qgo_mir\nQuantum MIR (Conjugate, Ctrl-Skip, Adjoint) + Hybrid SSA CFG IR"]
+    MIR --> OPT["Stage 4: qgo_opt\nO(n) Comparators, Clifford+T, Ancilla Recycling, Surface-Code Estimator"]
+    OPT --> TR["Stage 4.5: qgo_transpile\nDevice Topologies & SABRE Lookahead SWAP Router"]
+    TR --> QASM["Stage 5A: qgo_codegen_qasm\nOpenQASM 3.0 & 2.0 Emitter"]
+    TR --> QIR["Stage 5B: qgo_codegen_qir\nLLVM 17+/23 Opaque-ptr QIR Base/Adaptive + HUGR v1 + Native Rust AOT"]
+    OPT --> SIM["Stage 6: qgo_sim\nParallel Statevector + 512q Stabilizer + DensityMatrix + MPS + Autodiff + QGoVM"]
 ```
 
 ---
@@ -24,17 +26,19 @@ flowchart TD
 
 | Crate | Path | Responsibility |
 | :--- | :--- | :--- |
-| **`qgo_span`** | [`crates/qgo_span`](../crates/qgo_span/src/lib.rs) | Byte spans (`Span`), multi-file `SourceMap`, `lasso` symbol interning, and `ariadne`-style diagnostic rendering. |
-| **`qgo_lexer`** | [`crates/qgo_lexer`](../crates/qgo_lexer/src/lib.rs) | Zero-copy `logos` scanner and Go-compliant Automatic Semicolon Insertion (ASI) token filter. |
-| **`qgo_syntax`** | [`crates/qgo_syntax`](../crates/qgo_syntax/src/lib.rs) | Lossless `rowan` Concrete Syntax Tree (CST), typed AST nodes, error-recovering `chumsky` parser, and canonical `qgo fmt` source formatter. |
-| **`qgo_hir`** | [`crates/qgo_hir`](../crates/qgo_hir/src/lib.rs) | Symbol resolution, constant folding, classical/quantum type checking, purity lattice enforcement (`qfree` $\subset$ `unitary` $\subset$ Hybrid), and linear ownership checker (`E0400`–`E0403`). |
-| **`qgo_mir`** | [`crates/qgo_mir`](../crates/qgo_mir/src/lib.rs) | Quantum SSA wire-graph lowering (`MirStmt`), Pass 3.1 `Conjugate` synthesis, Pass 3.2 Control-Skip optimization, Pass 3.3 structural `adj` inversion, and Cuccaro/Draper arithmetic synthesis. |
-| **`qgo_opt`** | [`crates/qgo_opt`](../crates/qgo_opt/src/lib.rs) | Peephole gate cancellation ($X^2=I, H^2=I, CX^2=I, R_z(\theta_1)R_z(\theta_2)=R_z(\theta_1+\theta_2)$), multi-controlled Barenco Toffoli decomposition (`SynthMode::Width` vs. `SynthMode::Depth`), **Pass 4.5 Physical Ancilla Pool Recycling (`recycle_ancillas`)**, and static fault-tolerant resource estimation (`T`-count, Toffoli count, circuit depth, peak/recycled ancillas). |
-| **`qgo_codegen_qasm`** | [`crates/qgo_codegen_qasm`](../crates/qgo_codegen_qasm/src/lib.rs) | Standards-compliant **OpenQASM 3.0** emitter with `qubit[N]`, `bit[N]`, `ctrl @`, `inv @`, and structured compute/uncompute comments. |
-| **`qgo_codegen_qir`** | [`crates/qgo_codegen_qir`](../crates/qgo_codegen_qir/src/lib.rs) | Emits **QIR 1.0 Base/Adaptive LLVM IR** (`%Qubit*`, `@__quantum__qis__*`, `@__quantum__rt__qubit_release`), **Quantinuum HUGR v1 JSON**, and standalone **Native Rust AOT** source ([`rust_backend.rs`](../crates/qgo_codegen_qir/src/rust_backend.rs)). |
-| **`qgo_sim`** | [`crates/qgo_sim`](../crates/qgo_sim/src/lib.rs) | Exact $2^N$ complex `StatevectorSim` with physical qubit pool recycling, polynomial-time $O(N^2)$ Gottesman-Knill Clifford `StabilizerSim` ([`stabilizer.rs`](../crates/qgo_sim/src/stabilizer.rs)), **Tri-Color Mark-and-Sweep `ClassicalHeapGC`** ([`gc.rs`](../crates/qgo_sim/src/gc.rs)), hybrid `QGoVM` ([`vm.rs`](../crates/qgo_sim/src/vm.rs)), and animated GIF89a quantum memory visualizer ([`viz.rs`](../crates/qgo_sim/src/viz.rs)). |
-| **`qgo_lsp`** | [`crates/qgo_lsp`](../crates/qgo_lsp/src/lib.rs) | Language Server Protocol (LSP) JSON-RPC engine providing real-time diagnostics, hover purity/resource cards, and quantum state lifecycle inlay hints. |
-| **`qgo_driver`** | [`crates/qgo_driver`](../crates/qgo_driver/src/lib.rs) | Top-level compiler driver and `qgo` CLI binary (`build`, `run`, `test`, `estimate`, `viz`, `fmt`, `lsp`). |
+| **`qgo_span`** | [`crates/qgo_span`](../crates/qgo_span/src/lib.rs) | Byte spans (`Span`), multi-file `SourceMap`, string interning, and ANSI/JSON Ariadne-style diagnostic rendering with fix suggestions. |
+| **`qgo_lexer`** | [`crates/qgo_lexer`](../crates/qgo_lexer/src/lib.rs) | Zero-dependency tokenizer with comment trivia preservation, octal/hex/Unicode literals, concurrency tokens (`go`, `chan`, `select`, `<-`), and Go ASI. |
+| **`qgo_syntax`** | [`crates/qgo_syntax`](../crates/qgo_syntax/src/lib.rs) | Full QGo AST (generics, closures, methods, interfaces, concurrency, negative controls), recursive-descent + Pratt parser, and comment-preserving idempotent `qgo fmt`. |
+| **`qgo_pkg`** | [`crates/qgo_pkg`](../crates/qgo_pkg/src/lib.rs) | `qgo.toml` manifest parser, multi-file package loader, recursive import resolver (`E0501`/`E0502`/`E0503`), relocatable `std/` discovery, and FNV-1a `BuildCache`. |
+| **`qgo_hir`** | [`crates/qgo_hir`](../crates/qgo_hir/src/lib.rs) | Const-generic & oracle monomorphization, lexical scopes, static type checking (`E0309`–`E0315`), purity hierarchy (`qfree` $\subset$ `unitary` $\subset$ `hybrid`), linear ownership (`E0400`–`E0404`), and quantum thread-escape checks (`E0405`). |
+| **`qgo_mir`** | [`crates/qgo_mir`](../crates/qgo_mir/src/lib.rs) | Quantum MIR (`Conjugate`, Pass 3.2 Control-Skip, structural `adj`) AND unified Hybrid Quantum-Classical SSA CFG IR ([`hybrid.rs`](../crates/qgo_mir/src/hybrid.rs)). |
+| **`qgo_opt`** | [`crates/qgo_opt`](../crates/qgo_opt/src/lib.rs) | $O(n)$ quantum comparators, modular adders, multipliers, Cuccaro/Draper adders, multi-control V-chain decomposition, 7-T Clifford+T synthesis, commutation-aware peephole optimization, CFG-aware Pass 4.5 Ancilla Recycling, and DAG + surface-code resource estimation. |
+| **`qgo_transpile`** | [`crates/qgo_transpile`](../crates/qgo_transpile/src/lib.rs) | Hardware connectivity graphs (`linear`, `grid`, `all-to-all`), native basis translation, and SABRE lookahead SWAP routing. |
+| **`qgo_codegen_qasm`** | [`crates/qgo_codegen_qasm`](../crates/qgo_codegen_qasm/src/lib.rs) | Standards-compliant **OpenQASM 3.0** and **OpenQASM 2.0** emitters. |
+| **`qgo_codegen_qir`** | [`crates/qgo_codegen_qir`](../crates/qgo_codegen_qir/src/lib.rs) | LLVM 17+/23 opaque-`ptr` **QIR Base & Adaptive Profiles** (validated via `llvm-as`), genuine **Quantinuum HUGR v1** linear dataflow graph emitter ([`hugr.rs`](../crates/qgo_codegen_qir/src/hugr.rs)), and standalone **Native Rust AOT** ([`rust_backend.rs`](../crates/qgo_codegen_qir/src/rust_backend.rs)) with RAII Tri-Color GC, goroutines/channels, and on-demand TCP/TLS/OS/Crypto runtimes. |
+| **`qgo_sim`** | [`crates/qgo_sim`](../crates/qgo_sim/src/lib.rs) | Multi-threaded `StatevectorSim` (`std::thread::scope`, Born-rule shots, Pauli expectations, Parameter-Shift & Adjoint autodiff), bit-packed 512+ qubit `StabilizerSim`, `DensityMatrixSim` + `NoiseModel`, 60+ qubit `MpsSim`, `HybridExecutor`, `NetRuntime` (TCP + dynamic `libssl` TLS 1.2/1.3 + HTTP/1.1), `ClassicalHeapGC` (Dijkstra write barriers), `QGoVM`, and GIF/SVG/step-debugger visualizer. |
+| **`qgo_lsp`** | [`crates/qgo_lsp`](../crates/qgo_lsp/src/lib.rs) | Full JSON-RPC 2.0 Language Server (`--stdio`) with live diagnostics, hover static quantum resource estimates, go-to-definition, completion, `E0401` quick-fix code actions, document symbols, and formatting. |
+| **`qgo_driver`** | [`crates/qgo_driver`](../crates/qgo_driver/src/lib.rs) | End-to-end driver, interactive `qgo repl`, Local & Cloud QPU REST providers (`IonQ`, `IBM Quantum`, `Azure Quantum`), project-mode CLI (`init`, `check`, `build`, `run`, `test`, `estimate`, `debug`, `doc`, `viz`, `fmt`, `repl`, `lsp`). |
 
 ---
 

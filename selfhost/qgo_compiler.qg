@@ -101,6 +101,12 @@ func classifyWord(w string) -> string {
     if w == "if" || w == "else" || w == "for" || w == "return" || w == "break" || w == "continue" {
         return "KW"
     }
+    if w == "switch" || w == "case" || w == "default" || w == "range" || w == "map" || w == "interface" {
+        return "KW"
+    }
+    if w == "go" || w == "chan" || w == "select" {
+        return "KW"
+    }
     if w == "qubit" || w == "qreg" || w == "qint" || w == "qfixed" || w == "qalloc" || w == "measure" {
         return "KW"
     }

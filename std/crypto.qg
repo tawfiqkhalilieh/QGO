@@ -1,0 +1,26 @@
+package crypto
+
+// Sha256 returns the FIPS 180-4 SHA-256 lowercase hex digest of `data`.
+func Sha256(data string) string {
+    return crypto_sha256(data)
+}
+
+// HmacSha256 returns the RFC 2104 HMAC-SHA256 lowercase hex digest of `data` under `key`.
+func HmacSha256(key string, data string) string {
+    return crypto_hmac_sha256(key, data)
+}
+
+// Base64Encode encodes `data` using standard RFC 4648 Base64.
+func Base64Encode(data string) string {
+    return crypto_base64_encode(data)
+}
+
+// Base64Decode decodes a standard RFC 4648 Base64 string.
+func Base64Decode(b64 string) string {
+    return crypto_base64_decode(b64)
+}
+
+// RandomHex generates `numBytes` pseudo-random bytes encoded as lowercase hex.
+func RandomHex(numBytes int) string {
+    return crypto_random_hex(numBytes)
+}

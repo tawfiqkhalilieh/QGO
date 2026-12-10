@@ -1,0 +1,35 @@
+package main
+
+import "std/http"
+
+// Bell prepares a maximally entangled Bell state (|00> + |11>) / sqrt(2).
+func Bell(a qubit, b qubit) unitary {
+    H(a)
+    CX(a, b)
+}
+
+// QuantumHandler serves quantum Bell-pair measurement results as JSON over HTTP/HTTPS!
+func QuantumHandler(req http.Request) http.Response {
+    if req.Path == "/bell" {
+        a := qalloc()
+        b := qalloc()
+        Bell(a, b)
+        m0 := measure(a)
+        m1 := measure(b)
+        body := format("{\"m0\":", int_to_str(m0), ",\"m1\":", int_to_str(m1), "}")
+        return http.JSONResponse(200, body)
+    }
+    if req.Path == "/health" {
+        return http.NewResponse(200, "ok")
+    }
+    return http.NewResponse(404, format("not found: ", req.Path))
+}
+
+func main() {
+    println("Starting QGo Quantum HTTP server on http://127.0.0.1:8080")
+    println("Try: curl http://127.0.0.1:8080/bell")
+    err := http.ListenAndServe("127.0.0.1:8080", QuantumHandler)
+    if len(err) > 0 {
+        eprintln("server error:", err)
+    }
+}

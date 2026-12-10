@@ -6,17 +6,21 @@ use std::collections::{BTreeMap, HashMap};
 use qgo_mir::{MirFunc, MirGateKind, MirStmt, QubitWire};
 use qgo_opt::flatten_conjugates;
 
+pub mod autodiff;
 pub mod gc;
 pub mod hybrid_exec;
 pub mod mps;
+pub mod net;
 pub mod noise;
 pub mod stabilizer;
+pub mod sys_rt;
 pub mod viz;
 pub mod vm;
 
 pub use gc::{ClassicalHeapGC, GcColor, GcHandle, HeapObjKind, HeapSlot};
 pub use hybrid_exec::{HybridExecutor, HybridVal};
 pub use mps::MpsSim;
+pub use net::NetRuntime;
 pub use noise::{sample_noisy_shots, DensityMatrixSim, NoiseModel};
 pub use stabilizer::StabilizerSim;
 pub use viz::{
@@ -609,6 +613,66 @@ impl StatevectorSim {
         };
 
         let dim = 1usize << self.num_qubits;
+        let threads = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1);
+
+        if dim >= 16384 && threads > 1 {
+            let block_len = t_bit << 1;
+            if block_len == dim {
+                // Top-most qubit: split into lower (bit=0) and upper (bit=1) halves in parallel
+                let (lo, hi) = self.state.split_at_mut(t_bit);
+                let chunk = (t_bit / threads).max(1024);
+                std::thread::scope(|scope| {
+                    for (idx, (lo_c, hi_c)) in
+                        lo.chunks_mut(chunk).zip(hi.chunks_mut(chunk)).enumerate()
+                    {
+                        let base = idx * chunk;
+                        scope.spawn(move || {
+                            for (off, (a0, a1)) in lo_c.iter_mut().zip(hi_c.iter_mut()).enumerate()
+                            {
+                                let i0 = base + off;
+                                if (i0 & ctrl_mask) == ctrl_mask {
+                                    let v0 = *a0;
+                                    let v1 = *a1;
+                                    *a0 = u00 * v0 + u01 * v1;
+                                    *a1 = u10 * v0 + u11 * v1;
+                                }
+                            }
+                        });
+                    }
+                });
+            } else {
+                // Align chunks to `block_len` so every (i0, i0 | t_bit) pair lives inside one chunk
+                let blocks_per_thread = ((dim / block_len) / threads).max(1);
+                let chunk_len = blocks_per_thread * block_len;
+                std::thread::scope(|scope| {
+                    for (c_idx, slice) in self.state.chunks_mut(chunk_len).enumerate() {
+                        let base = c_idx * chunk_len;
+                        scope.spawn(move || {
+                            let len = slice.len();
+                            let mut off = 0usize;
+                            while off < len {
+                                for local in 0..t_bit {
+                                    let i0 = base + off + local;
+                                    if (i0 & ctrl_mask) == ctrl_mask {
+                                        let p0 = off + local;
+                                        let p1 = p0 + t_bit;
+                                        let a0 = slice[p0];
+                                        let a1 = slice[p1];
+                                        slice[p0] = u00 * a0 + u01 * a1;
+                                        slice[p1] = u10 * a0 + u11 * a1;
+                                    }
+                                }
+                                off += block_len;
+                            }
+                        });
+                    }
+                });
+            }
+            return;
+        }
+
         for i0 in 0..dim {
             if (i0 & t_bit) == 0 && (i0 & ctrl_mask) == ctrl_mask {
                 let i1 = i0 | t_bit;

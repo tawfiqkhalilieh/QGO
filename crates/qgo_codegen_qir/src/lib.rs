@@ -1,6 +1,8 @@
 //! `qgo_codegen_qir`: Pass 5.2 QIR (Quantum Intermediate Representation) LLVM IR
 //! (QIR 1.0/2.0 Base & Adaptive Profiles with opaque `ptr`) and HUGR emitter.
 
+mod aot_net_rt;
+mod aot_sys_rt;
 pub mod hugr;
 pub mod rust_backend;
 pub use hugr::emit_hugr_v1_json;

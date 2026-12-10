@@ -1,0 +1,189 @@
+package json
+
+// Escape escapes JSON special characters inside a string value.
+func Escape(s string) string {
+    r := replace(s, "\\", "\\\\")
+    r = replace(r, "\"", "\\\"")
+    r = replace(r, "\n", "\\n")
+    r = replace(r, "\r", "\\r")
+    r = replace(r, "\t", "\\t")
+    return r
+}
+
+// Quote wraps and escapes `s` as a JSON string literal.
+func Quote(s string) string {
+    return format("\"", Escape(s), "\"")
+}
+
+// MarshalMap serializes a map[string]string into a JSON object string.
+func MarshalMap(m map[string]string) string {
+    out := "{"
+    first := true
+    for k, v := range m {
+        if !first {
+            out = format(out, ",")
+        }
+        first = false
+        out = format(out, Quote(k), ":", Quote(v))
+    }
+    return format(out, "}")
+}
+
+// MarshalIntMap serializes a map[string]int into a JSON object string.
+func MarshalIntMap(m map[string]int) string {
+    out := "{"
+    first := true
+    for k, v := range m {
+        if !first {
+            out = format(out, ",")
+        }
+        first = false
+        out = format(out, Quote(k), ":", int_to_str(v))
+    }
+    return format(out, "}")
+}
+
+func skipWs(s string, pos int) int {
+    n := len(s)
+    i := pos
+    for i < n {
+        b := byte_at(s, i)
+        if b == 32 || b == 9 || b == 10 || b == 13 {
+            i++
+        } else {
+            break
+        }
+    }
+    return i
+}
+
+func readJsonStringEnd(s string, start int) int {
+    // start points to opening '"'
+    n := len(s)
+    i := start + 1
+    for i < n {
+        b := byte_at(s, i)
+        if b == 92 {
+            i += 2
+            continue
+        }
+        if b == 34 {
+            return i + 1
+        }
+        i++
+    }
+    return n
+}
+
+func readJsonValueEnd(s string, start int) int {
+    n := len(s)
+    i := skipWs(s, start)
+    if i >= n {
+        return n
+    }
+    b := byte_at(s, i)
+    if b == 34 {
+        return readJsonStringEnd(s, i)
+    }
+    if b == 123 || b == 91 {
+        depth := 0
+        for i < n {
+            c := byte_at(s, i)
+            if c == 34 {
+                i = readJsonStringEnd(s, i)
+                continue
+            }
+            if c == 123 || c == 91 {
+                depth++
+            } else if c == 125 || c == 93 {
+                depth--
+                if depth == 0 {
+                    return i + 1
+                }
+            }
+            i++
+        }
+        return n
+    }
+    for i < n {
+        c := byte_at(s, i)
+        if c == 44 || c == 125 || c == 93 || c == 32 || c == 9 || c == 10 || c == 13 {
+            return i
+        }
+        i++
+    }
+    return n
+}
+
+func unquoteJson(raw string) string {
+    t := trim(raw)
+    if len(t) >= 2 && byte_at(t, 0) == 34 && byte_at(t, len(t) - 1) == 34 {
+        inner := substr(t, 1, len(t) - 1)
+        inner = replace(inner, "\\n", "\n")
+        inner = replace(inner, "\\t", "\t")
+        inner = replace(inner, "\\\"", "\"")
+        inner = replace(inner, "\\\\", "\\")
+        return inner
+    }
+    return t
+}
+
+// ParseObject parses top-level key/value pairs from a JSON object string into a map[string]string.
+func ParseObject(raw string) map[string]string {
+    out := map[string]string{}
+    n := len(raw)
+    i := skipWs(raw, 0)
+    if i >= n || byte_at(raw, i) != 123 {
+        return out
+    }
+    i++
+    for i < n {
+        i = skipWs(raw, i)
+        if i >= n || byte_at(raw, i) == 125 {
+            break
+        }
+        if byte_at(raw, i) != 34 {
+            break
+        }
+        keyEnd := readJsonStringEnd(raw, i)
+        key := unquoteJson(substr(raw, i, keyEnd))
+        i = skipWs(raw, keyEnd)
+        if i >= n || byte_at(raw, i) != 58 {
+            break
+        }
+        i = skipWs(raw, i + 1)
+        valEnd := readJsonValueEnd(raw, i)
+        val := unquoteJson(substr(raw, i, valEnd))
+        out[key] = val
+        i = skipWs(raw, valEnd)
+        if i < n && byte_at(raw, i) == 44 {
+            i++
+        }
+    }
+    return out
+}
+
+// GetString returns the decoded string value of `key` in JSON object `raw`.
+func GetString(raw string, key string) string {
+    obj := ParseObject(raw)
+    return obj[key]
+}
+
+// GetInt returns the integer value of `key` in JSON object `raw`.
+func GetInt(raw string, key string) int {
+    return str_to_int(GetString(raw, key))
+}
+
+// GetPath traverses a dot-separated path (e.g. "meta.job.status") in nested JSON objects.
+func GetPath(raw string, dotPath string) string {
+    segs := split(dotPath, ".")
+    curr := raw
+    for i := 0; i < len(segs); i++ {
+        obj := ParseObject(curr)
+        curr = obj[segs[i]]
+        if len(curr) == 0 {
+            return ""
+        }
+    }
+    return curr
+}
